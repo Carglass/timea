@@ -1,0 +1,80 @@
+name: Node LTS bump
+
+# Keeps the exact Node pin in mise.toml on the newest LTS release (patches,
+# security releases, and new LTS majors). Opens or updates a PR when behind.
+on:
+  schedule:
+    - cron: "0 6 * * *" # daily
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write # to dispatch CI: PRs opened with GITHUB_TOKEN don't trigger it
+
+concurrency: node-lts-bump
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find latest Node LTS
+        id: latest
+        run: |
+          curl -fsSL https://nodejs.org/dist/index.json -o index.json
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, re
+          releases = json.load(open("index.json"))
+          latest = next(r for r in releases if r["lts"])
+          current = re.search(r'^node = "([^"]+)"', open("mise.toml").read(), re.M).group(1)
+          # Security releases newer than the pin, on its line or the target line.
+          ver = lambda v: tuple(int(x) for x in v.lstrip("v").split("."))
+          cur, tgt = ver(current), ver(latest["version"])
+          newer = [r for r in releases
+                   if re.fullmatch(r"v\d+\.\d+\.\d+", r["version"])
+                   and cur < ver(r["version"]) <= tgt
+                   and ver(r["version"])[0] in (cur[0], tgt[0])]
+          security = [r["version"] for r in newer if r["security"]]
+          print(f"version={latest['version'].lstrip('v')}")
+          print(f"codename={latest['lts']}")
+          print(f"current={current}")
+          print(f"security={' '.join(security)}")
+          PY
+
+      - name: Open or update PR
+        if: steps.latest.outputs.version != steps.latest.outputs.current
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.latest.outputs.version }}
+          CURRENT: ${{ steps.latest.outputs.current }}
+          CODENAME: ${{ steps.latest.outputs.codename }}
+          SECURITY: ${{ steps.latest.outputs.security }}
+        run: |
+          branch="bot/node-lts-bump"
+          sed -i -E "s/^node = \"[^\"]+\"/node = \"$VERSION\"/" mise.toml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git commit -am "chore: bump Node to $VERSION ($CODENAME LTS)"
+          git push --force origin "$branch"
+
+          title="chore: bump Node $CURRENT → $VERSION ($CODENAME LTS)"
+          body="Automated bump to the latest Node LTS release."
+          if [ -n "$SECURITY" ]; then
+            title="security: $title"
+            body="$body
+
+          **Includes security releases: $SECURITY.** See https://nodejs.org/en/blog/vulnerability for details. Merge promptly."
+          fi
+          body="$body
+
+          Changelog: https://github.com/nodejs/node/releases/tag/v$VERSION"
+
+          if gh pr view "$branch" --json state -q .state 2>/dev/null | grep -q OPEN; then
+            gh pr edit "$branch" --title "$title" --body "$body"
+          else
+            gh pr create --head "$branch" --base main --title "$title" --body "$body"
+          fi
+          gh workflow run ci.yml --ref "$branch"

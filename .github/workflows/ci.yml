@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch: # lets node-lts-bump.yml run CI on its PRs
 
 jobs:
   frontend:

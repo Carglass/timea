@@ -6,5 +6,7 @@
 
 [tools]
 rust = { version = "1.100.1", components = ["rustfmt", "clippy"] }
-node = "26.15.1" # >= 26.15.0 required: Dec 2026 security release
+# node: exact latest-LTS version, kept current by .github/workflows/node-lts-bump.yml
+# (opens a PR whenever a newer LTS release ships, security fixes included).
+node = "26.15.1"
 pnpm = "12.25.1"
