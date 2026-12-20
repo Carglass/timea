@@ -341,8 +341,14 @@ mod tests {
     fn cached_session_computes_elapsed_without_negative_clock_skew() {
         let t0 = local_dt(2026, 12, 19, 10, 0, 0);
         let session = running_session(t0, 42);
-        assert_eq!(session.elapsed_secs_at(t0 + ChronoDuration::seconds(18)), 60);
+        assert_eq!(
+            session.elapsed_secs_at(t0 + ChronoDuration::seconds(18)),
+            60
+        );
         // Wall clock jumped backwards -> clamped to accumulated_secs
-        assert_eq!(session.elapsed_secs_at(t0 - ChronoDuration::seconds(30)), 42);
+        assert_eq!(
+            session.elapsed_secs_at(t0 - ChronoDuration::seconds(30)),
+            42
+        );
     }
 }

@@ -216,8 +216,15 @@ impl Database {
             .optional()
             .map_err(|e| format!("failed to read active session: {e}"))?;
 
-        let Some((project_id, project_name, project_color, task, started_at, accumulated_secs, resumed_at)) =
-            row
+        let Some((
+            project_id,
+            project_name,
+            project_color,
+            task,
+            started_at,
+            accumulated_secs,
+            resumed_at,
+        )) = row
         else {
             return Ok(None);
         };
@@ -308,10 +315,7 @@ impl Database {
         self.toggle_pause_at(Local::now())
     }
 
-    pub fn toggle_pause_at(
-        &self,
-        now: DateTime<Local>,
-    ) -> Result<Option<ActiveSession>, String> {
+    pub fn toggle_pause_at(&self, now: DateTime<Local>) -> Result<Option<ActiveSession>, String> {
         let row = self
             .conn
             .query_row(
@@ -408,9 +412,9 @@ impl Database {
                 id
             }
             Err(err) => {
-                let _ = self
-                    .conn
-                    .execute_batch("ROLLBACK TO SAVEPOINT finish_task; RELEASE SAVEPOINT finish_task");
+                let _ = self.conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT finish_task; RELEASE SAVEPOINT finish_task",
+                );
                 return Err(err);
             }
         };
@@ -606,7 +610,11 @@ fn aggregate_entries(entries: &[TimeEntry]) -> (i64, Vec<ProjectTotal>) {
     }
 
     let mut by_project: Vec<ProjectTotal> = map.into_values().collect();
-    by_project.sort_by(|a, b| b.total_secs.cmp(&a.total_secs).then_with(|| a.project_id.cmp(&b.project_id)));
+    by_project.sort_by(|a, b| {
+        b.total_secs
+            .cmp(&a.total_secs)
+            .then_with(|| a.project_id.cmp(&b.project_id))
+    });
     (total_secs, by_project)
 }
 
@@ -769,7 +777,10 @@ mod tests {
         db.toggle_pause_at(t1).unwrap();
         let cached_paused = db.get_cached_active_session().unwrap().unwrap();
         assert_eq!(cached_paused.status(), TimerStatus::Paused);
-        assert_eq!(cached_paused.elapsed_secs_at(t1 + Duration::minutes(10)), 125);
+        assert_eq!(
+            cached_paused.elapsed_secs_at(t1 + Duration::minutes(10)),
+            125
+        );
 
         db.shrink_memory();
     }
