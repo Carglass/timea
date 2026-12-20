@@ -196,10 +196,9 @@ fn format_macos_tooltip(session: Option<&ActiveSession>) -> String {
     match session {
         None => "Timea — Click to start tracking".to_string(),
         Some(s) => match s.status {
-            TimerStatus::Running => format!(
-                "Timea — {}: {}\nClick to open menu",
-                s.project_name, s.task
-            ),
+            TimerStatus::Running => {
+                format!("Timea — {}: {}\nClick to open menu", s.project_name, s.task)
+            }
             TimerStatus::Paused => format!(
                 "Timea — Paused • {}: {}\nClick to open menu",
                 s.project_name, s.task
