@@ -1,4 +1,5 @@
 mod activity;
+mod idle;
 mod tray;
 
 use std::sync::{Condvar, Mutex};

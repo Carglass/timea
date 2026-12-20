@@ -23,7 +23,7 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(20);
 const SUSPEND_GAP_SLACK_SECS: i64 = 60;
 
 /// Input-idle time after which the user is considered away from the computer.
-const AWAY_AFTER_IDLE_SECS: u64 = 3 * 60;
+pub const AWAY_AFTER_IDLE_SECS: u64 = 3 * 60;
 
 /// Input-idle time after which untracked usage resets, so returning from a
 /// break starts a fresh grace period.
