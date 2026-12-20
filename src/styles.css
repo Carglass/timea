@@ -620,9 +620,17 @@ html, body {
 
 .week-bar-fill {
   width: 100%;
-  background: var(--accent);
   border-radius: 4px 4px 0 0;
   min-height: 0;
+  display: flex;
+  flex-direction: column-reverse;
+  gap: 1px;
+  overflow: hidden;
+}
+
+.week-bar-seg {
+  flex-basis: 0;
+  min-height: 2px;
 }
 
 .week-day-lbl {
