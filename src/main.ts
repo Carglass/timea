@@ -1,5 +1,5 @@
 import "./styles.css";
-import { api, type ActiveSession, type AppStateSnapshot, type Report } from "./api";
+import { api, type AppStateSnapshot, type Report } from "./api";
 import {
   escapeHtml,
   formatClockRange,
@@ -53,39 +53,47 @@ const ui: UiState = {
 };
 
 let toastTimer: number | null = null;
+let refreshInFlight: Promise<void> | null = null;
+let refreshQueued = false;
+
 const root = document.getElementById("app")!;
+let bodyEl: HTMLElement;
+let footerStatusEl: HTMLElement;
+let navButtons: NodeListOf<HTMLButtonElement>;
+
+function isTabId(value: string | null | undefined): value is TabId {
+  return value === "timer" || value === "projects" || value === "reports";
+}
+
+function clearToastTimer() {
+  if (toastTimer !== null) {
+    window.clearTimeout(toastTimer);
+    toastTimer = null;
+  }
+}
 
 function setToast(message: string) {
   ui.toast = message;
-  const el = document.getElementById("footerStatus");
-  if (el) {
-    el.textContent = message;
-    el.classList.add("footer-toast");
-  }
-  if (toastTimer) window.clearTimeout(toastTimer);
+  footerStatusEl.textContent = message;
+  footerStatusEl.classList.add("footer-toast");
+  clearToastTimer();
   toastTimer = window.setTimeout(() => {
     ui.toast = "";
-    const status = document.getElementById("footerStatus");
-    if (status) {
-      status.textContent = "Esc to close";
-      status.classList.remove("footer-toast");
-    }
+    toastTimer = null;
+    footerStatusEl.textContent = "Esc to close";
+    footerStatusEl.classList.remove("footer-toast");
   }, 2400);
 }
 
-async function refreshState() {
-  ui.snapshot = await api.getState();
-  const activeProjects = ui.snapshot.projects.filter((p) => !p.archived);
+function applySnapshot(snapshot: AppStateSnapshot) {
+  ui.snapshot = snapshot;
+  const activeProjects = snapshot.projects.filter((p) => !p.archived);
   if (
     ui.selectedProjectId === null ||
     !activeProjects.some((p) => p.id === ui.selectedProjectId)
   ) {
     ui.selectedProjectId = activeProjects[0]?.id ?? null;
   }
-  if (ui.tab === "reports") {
-    await loadReport();
-  }
-  render();
 }
 
 async function loadReport() {
@@ -95,11 +103,33 @@ async function loadReport() {
       : await api.getWeeklyReport(ui.reportDate);
 }
 
-function updateLiveTimerDom(session: ActiveSession) {
-  ui.snapshot.activeSession = session;
+async function refreshState(): Promise<void> {
+  if (refreshInFlight) {
+    refreshQueued = true;
+    return refreshInFlight;
+  }
+  refreshInFlight = (async () => {
+    do {
+      refreshQueued = false;
+      applySnapshot(await api.getState());
+      if (ui.tab === "reports") {
+        await loadReport();
+      }
+      render();
+    } while (refreshQueued);
+  })().finally(() => {
+    refreshInFlight = null;
+  });
+  return refreshInFlight;
+}
+
+function updateLiveTimerDom(elapsedSecs: number) {
+  if (ui.snapshot.activeSession) {
+    ui.snapshot.activeSession.elapsedSecs = elapsedSecs;
+  }
   const el = document.getElementById("bigTimer");
   if (el) {
-    el.textContent = formatTimerHms(session.elapsedSecs);
+    el.textContent = formatTimerHms(elapsedSecs);
   }
 }
 
@@ -109,9 +139,10 @@ async function handleStartTask() {
     return;
   }
   try {
-    await api.startTask(ui.selectedProjectId, ui.taskDraft);
+    const session = await api.startTask(ui.selectedProjectId, ui.taskDraft);
     ui.taskDraft = "";
-    await refreshState();
+    ui.snapshot.activeSession = session;
+    render();
   } catch (err) {
     setToast(String(err));
   }
@@ -119,8 +150,7 @@ async function handleStartTask() {
 
 async function handleTogglePause() {
   try {
-    const updated = await api.togglePause();
-    ui.snapshot.activeSession = updated;
+    ui.snapshot.activeSession = await api.togglePause();
     render();
   } catch (err) {
     setToast(String(err));
@@ -145,7 +175,8 @@ async function handleFinishTask() {
 async function handleDiscardTask() {
   try {
     await api.discardTask();
-    await refreshState();
+    ui.snapshot.activeSession = null;
+    render();
     setToast("Session discarded");
   } catch (err) {
     setToast(String(err));
@@ -461,14 +492,8 @@ function renderReportsTab(): string {
   `;
 }
 
-function render() {
-  const bodyHtml =
-    ui.tab === "timer"
-      ? renderTimerTab()
-      : ui.tab === "projects"
-      ? renderProjectsTab()
-      : renderReportsTab();
-
+/** Mount the static header/main/footer shell once and bind delegated listeners. */
+function mountShell() {
   root.innerHTML = `
     <header class="header" data-tauri-drag-region>
       <div class="brand" data-tauri-drag-region>
@@ -479,173 +504,189 @@ function render() {
         <span>Timea</span>
       </div>
       <nav class="tabs" role="tablist">
-        <button type="button" class="tab-btn ${ui.tab === "timer" ? "active" : ""}" data-tab="timer">Timer</button>
-        <button type="button" class="tab-btn ${ui.tab === "projects" ? "active" : ""}" data-tab="projects">Projects</button>
-        <button type="button" class="tab-btn ${ui.tab === "reports" ? "active" : ""}" data-tab="reports">Reports</button>
+        <button type="button" class="tab-btn" data-tab="timer">Timer</button>
+        <button type="button" class="tab-btn" data-tab="projects">Projects</button>
+        <button type="button" class="tab-btn" data-tab="reports">Reports</button>
       </nav>
     </header>
-    <main class="body">${bodyHtml}</main>
+    <main class="body" id="mainBody"></main>
     <footer class="footer">
-      <span id="footerStatus" class="${ui.toast ? "footer-toast" : ""}">${escapeHtml(
-        ui.toast || "Esc to close"
-      )}</span>
+      <span id="footerStatus">Esc to close</span>
       <button type="button" class="mini-btn" id="btnQuit">Quit</button>
     </footer>
   `;
 
-  bindEvents();
-}
+  bodyEl = document.getElementById("mainBody")!;
+  footerStatusEl = document.getElementById("footerStatus")!;
+  navButtons = root.querySelectorAll<HTMLButtonElement>("[data-tab]");
 
-function bindEvents() {
-  root.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      ui.tab = btn.dataset.tab as TabId;
-      if (ui.tab === "reports") {
-        await loadReport();
+  root.addEventListener("click", (e) => {
+    const target = (e.target as HTMLElement | null)?.closest<HTMLElement>(
+      "button, [data-tab], [data-select-project], [data-recent-idx], [data-archive], [data-restore], [data-report-mode], [data-delete-entry]"
+    );
+    if (!target) return;
+
+    if (target.dataset.tab) {
+      const nextTab = target.dataset.tab as TabId;
+      ui.tab = nextTab;
+      if (nextTab === "reports") {
+        void loadReport().then(render);
+      } else {
+        ui.report = null;
+        render();
       }
-      render();
-    });
-  });
+      return;
+    }
 
-  document.getElementById("btnQuit")?.addEventListener("click", () => {
-    void api.quitApp();
-  });
+    if (target.id === "btnQuit") {
+      void api.quitApp();
+      return;
+    }
 
-  // Timer tab bindings
-  root.querySelectorAll<HTMLButtonElement>("[data-select-project]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      ui.selectedProjectId = Number(btn.dataset.selectProject);
+    if (target.dataset.selectProject) {
+      ui.selectedProjectId = Number(target.dataset.selectProject);
       render();
       document.getElementById("taskInput")?.focus();
-    });
-  });
+      return;
+    }
 
-  const taskInput = document.getElementById("taskInput") as HTMLInputElement | null;
-  if (taskInput) {
-    taskInput.addEventListener("input", () => {
-      ui.taskDraft = taskInput.value;
-    });
-    taskInput.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
-        void handleStartTask();
-      }
-    });
-  }
+    if (target.id === "btnStart") {
+      void handleStartTask();
+      return;
+    }
 
-  document.getElementById("btnStart")?.addEventListener("click", () => {
-    void handleStartTask();
-  });
-
-  root.querySelectorAll<HTMLButtonElement>("[data-recent-idx]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const item = ui.snapshot.recentTasks[Number(btn.dataset.recentIdx)];
+    if (target.dataset.recentIdx !== undefined) {
+      const item = ui.snapshot.recentTasks[Number(target.dataset.recentIdx)];
       if (!item) return;
       ui.selectedProjectId = item.projectId;
       ui.taskDraft = item.task;
-      await handleStartTask();
-    });
-  });
+      void handleStartTask();
+      return;
+    }
 
-  document.getElementById("btnTogglePause")?.addEventListener("click", () => {
-    void handleTogglePause();
-  });
-  document.getElementById("btnFinish")?.addEventListener("click", () => {
-    void handleFinishTask();
-  });
-  document.getElementById("btnDiscard")?.addEventListener("click", () => {
-    void handleDiscardTask();
-  });
+    if (target.id === "btnTogglePause") {
+      void handleTogglePause();
+      return;
+    }
 
-  // Projects tab bindings
-  document.getElementById("btnCycleColor")?.addEventListener("click", () => {
-    ui.newProjectColorIdx = (ui.newProjectColorIdx + 1) % COLOR_PALETTE.length;
-    render();
-  });
+    if (target.id === "btnFinish") {
+      void handleFinishTask();
+      return;
+    }
 
-  const newProjInput = document.getElementById("newProjInput") as HTMLInputElement | null;
-  if (newProjInput) {
-    newProjInput.addEventListener("input", () => {
-      ui.newProjectName = newProjInput.value;
-    });
-    newProjInput.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
-        void handleCreateProject();
-      }
-    });
-  }
+    if (target.id === "btnDiscard") {
+      void handleDiscardTask();
+      return;
+    }
 
-  document.getElementById("btnAddProject")?.addEventListener("click", () => {
-    void handleCreateProject();
-  });
-
-  root.querySelectorAll<HTMLButtonElement>("[data-archive]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const id = Number(btn.dataset.archive);
-      await api.setProjectArchived(id, true);
-      await refreshState();
-      setToast("Project archived");
-    });
-  });
-
-  root.querySelectorAll<HTMLButtonElement>("[data-restore]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const id = Number(btn.dataset.restore);
-      await api.setProjectArchived(id, false);
-      await refreshState();
-      setToast("Project restored");
-    });
-  });
-
-  document.getElementById("btnToggleArchived")?.addEventListener("click", () => {
-    ui.showArchived = !ui.showArchived;
-    render();
-  });
-
-  // Reports tab bindings
-  root.querySelectorAll<HTMLButtonElement>("[data-report-mode]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      ui.reportMode = btn.dataset.reportMode as "daily" | "weekly";
-      ui.reportDate = toLocalDateKey(new Date());
-      await loadReport();
+    if (target.id === "btnCycleColor") {
+      ui.newProjectColorIdx = (ui.newProjectColorIdx + 1) % COLOR_PALETTE.length;
       render();
-    });
+      return;
+    }
+
+    if (target.id === "btnAddProject") {
+      void handleCreateProject();
+      return;
+    }
+
+    if (target.dataset.archive) {
+      const id = Number(target.dataset.archive);
+      void api.setProjectArchived(id, true).then(async () => {
+        await refreshState();
+        setToast("Project archived");
+      });
+      return;
+    }
+
+    if (target.dataset.restore) {
+      const id = Number(target.dataset.restore);
+      void api.setProjectArchived(id, false).then(async () => {
+        await refreshState();
+        setToast("Project restored");
+      });
+      return;
+    }
+
+    if (target.id === "btnToggleArchived") {
+      ui.showArchived = !ui.showArchived;
+      render();
+      return;
+    }
+
+    if (target.dataset.reportMode) {
+      ui.reportMode = target.dataset.reportMode as "daily" | "weekly";
+      ui.reportDate = toLocalDateKey(new Date());
+      void loadReport().then(render);
+      return;
+    }
+
+    if (target.id === "btnPrevPeriod") {
+      const step = ui.reportMode === "daily" ? -1 : -7;
+      ui.reportDate = shiftDateKey(ui.reportDate, step);
+      void loadReport().then(render);
+      return;
+    }
+
+    if (target.id === "btnNextPeriod") {
+      const today = toLocalDateKey(new Date());
+      const step = ui.reportMode === "daily" ? 1 : 7;
+      const next = shiftDateKey(ui.reportDate, step);
+      ui.reportDate = next > today ? today : next;
+      void loadReport().then(render);
+      return;
+    }
+
+    if (target.dataset.deleteEntry) {
+      const id = Number(target.dataset.deleteEntry);
+      void api.deleteEntry(id).then(async () => {
+        await refreshState();
+        setToast("Entry removed");
+      });
+    }
   });
 
-  document.getElementById("btnPrevPeriod")?.addEventListener("click", async () => {
-    const step = ui.reportMode === "daily" ? -1 : -7;
-    ui.reportDate = shiftDateKey(ui.reportDate, step);
-    await loadReport();
-    render();
+  root.addEventListener("input", (e) => {
+    const el = e.target as HTMLInputElement | null;
+    if (!el) return;
+    if (el.id === "taskInput") {
+      ui.taskDraft = el.value;
+    } else if (el.id === "newProjInput") {
+      ui.newProjectName = el.value;
+    }
   });
 
-  document.getElementById("btnNextPeriod")?.addEventListener("click", async () => {
-    const today = toLocalDateKey(new Date());
-    const step = ui.reportMode === "daily" ? 1 : 7;
-    const next = shiftDateKey(ui.reportDate, step);
-    ui.reportDate = next > today ? today : next;
-    await loadReport();
-    render();
+  root.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter") return;
+    const el = e.target as HTMLElement | null;
+    if (!el) return;
+    if (el.id === "taskInput") {
+      void handleStartTask();
+    } else if (el.id === "newProjInput") {
+      void handleCreateProject();
+    }
   });
 
-  const dateInput = document.getElementById("reportDateInput") as HTMLInputElement | null;
-  if (dateInput) {
-    dateInput.addEventListener("change", async () => {
-      if (dateInput.value) {
-        ui.reportDate = dateInput.value;
-        await loadReport();
-        render();
-      }
-    });
-  }
-
-  root.querySelectorAll<HTMLButtonElement>("[data-delete-entry]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const id = Number(btn.dataset.deleteEntry);
-      await api.deleteEntry(id);
-      await refreshState();
-      setToast("Entry removed");
-    });
+  root.addEventListener("change", (e) => {
+    const el = e.target as HTMLInputElement | null;
+    if (el?.id === "reportDateInput" && el.value) {
+      ui.reportDate = el.value;
+      void loadReport().then(render);
+    }
   });
+}
+
+function render() {
+  navButtons.forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.tab === ui.tab);
+  });
+
+  bodyEl.innerHTML =
+    ui.tab === "timer"
+      ? renderTimerTab()
+      : ui.tab === "projects"
+      ? renderProjectsTab()
+      : renderReportsTab();
 }
 
 window.addEventListener("keydown", (e) => {
@@ -654,21 +695,52 @@ window.addEventListener("keydown", (e) => {
   }
 });
 
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    clearToastTimer();
+    ui.toast = "";
+    footerStatusEl.textContent = "Esc to close";
+    footerStatusEl.classList.remove("footer-toast");
+    ui.report = null;
+  }
+});
+
 async function boot() {
-  await api.onTimerTick((session) => updateLiveTimerDom(session));
+  mountShell();
+
+  await api.onTimerTick((elapsedSecs) => updateLiveTimerDom(elapsedSecs));
   await api.onStateChanged(() => {
-    void refreshState();
-  });
-  await api.onNavigate(async (tab) => {
-    if (tab === "timer" || tab === "projects" || tab === "reports") {
-      ui.tab = tab;
-      await refreshState();
-      if (tab === "timer" && !ui.snapshot.activeSession) {
-        document.getElementById("taskInput")?.focus();
-      }
+    if (!document.hidden) {
+      void refreshState();
     }
   });
-  await refreshState();
+  await api.onPopoverOpen(async (tab) => {
+    if (isTabId(tab)) {
+      ui.tab = tab;
+      if (tab !== "reports") {
+        ui.report = null;
+      }
+    }
+    await refreshState();
+    if (ui.tab === "timer" && !ui.snapshot.activeSession) {
+      document.getElementById("taskInput")?.focus();
+    }
+  });
+
+  const bootData = await api.popoverBoot();
+  if (isTabId(bootData.tab)) {
+    ui.tab = bootData.tab;
+  }
+  applySnapshot(bootData.snapshot);
+  if (ui.tab === "reports") {
+    await loadReport();
+  }
+  render();
+  await api.popoverReady();
+
+  if (ui.tab === "timer" && !ui.snapshot.activeSession) {
+    document.getElementById("taskInput")?.focus();
+  }
 }
 
 void boot();

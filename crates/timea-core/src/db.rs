@@ -6,8 +6,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::models::{
     ActiveSession, AppStateSnapshot, DailyBucket, Project, ProjectTotal, RecentTask, Report,
-    TimeEntry, TimerStatus,
+    TimeEntry,
 };
+use crate::runtime::CachedActiveSession;
 
 pub struct Database {
     conn: Connection,
@@ -36,11 +37,19 @@ impl Database {
     }
 
     fn init(&self) -> Result<(), String> {
+        // Cap prepared statement cache so memory stays minimal over long uptimes.
+        self.conn.set_prepared_statement_cache_capacity(16);
+
         self.conn
             .execute_batch(
                 "
                 PRAGMA foreign_keys = ON;
                 PRAGMA journal_mode = WAL;
+                PRAGMA synchronous = NORMAL;
+                PRAGMA cache_size = -256;
+                PRAGMA mmap_size = 0;
+                PRAGMA wal_autocheckpoint = 100;
+                PRAGMA temp_store = MEMORY;
 
                 CREATE TABLE IF NOT EXISTS projects (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -60,8 +69,11 @@ impl Database {
                     local_date TEXT NOT NULL
                 );
 
-                CREATE INDEX IF NOT EXISTS idx_time_entries_local_date
-                    ON time_entries(local_date);
+                DROP INDEX IF EXISTS idx_time_entries_local_date;
+                CREATE INDEX IF NOT EXISTS idx_time_entries_local_date_id
+                    ON time_entries(local_date, id DESC);
+                CREATE INDEX IF NOT EXISTS idx_time_entries_project_task_id
+                    ON time_entries(project_id, task, id DESC);
 
                 CREATE TABLE IF NOT EXISTS active_session (
                     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -93,6 +105,11 @@ impl Database {
         Ok(())
     }
 
+    /// Ask SQLite to release unused page cache memory back to the allocator.
+    pub fn shrink_memory(&self) {
+        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
+    }
+
     pub fn get_snapshot(&self) -> Result<AppStateSnapshot, String> {
         self.get_snapshot_at(Local::now())
     }
@@ -108,7 +125,7 @@ impl Database {
     pub fn list_projects(&self) -> Result<Vec<Project>, String> {
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare_cached(
                 "SELECT id, name, color, archived, created_at
                  FROM projects
                  ORDER BY archived ASC, id ASC",
@@ -173,6 +190,55 @@ impl Database {
         Ok(())
     }
 
+    pub fn get_cached_active_session(&self) -> Result<Option<CachedActiveSession>, String> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT a.project_id, p.name, p.color, a.task, a.started_at, a.accumulated_secs, a.resumed_at
+                 FROM active_session a
+                 JOIN projects p ON p.id = a.project_id
+                 WHERE a.singleton = 1",
+            )
+            .map_err(|e| format!("failed to prepare active session query: {e}"))?;
+
+        let row = stmt
+            .query_row([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                ))
+            })
+            .optional()
+            .map_err(|e| format!("failed to read active session: {e}"))?;
+
+        let Some((project_id, project_name, project_color, task, started_at, accumulated_secs, resumed_at)) =
+            row
+        else {
+            return Ok(None);
+        };
+
+        let parsed_resumed = resumed_at.and_then(|ts| {
+            DateTime::parse_from_rfc3339(&ts)
+                .ok()
+                .map(|dt| dt.with_timezone(&Local))
+        });
+
+        Ok(Some(CachedActiveSession {
+            project_id,
+            project_name,
+            project_color,
+            task,
+            started_at,
+            accumulated_secs,
+            resumed_at: parsed_resumed,
+        }))
+    }
+
     pub fn get_active_session(&self) -> Result<Option<ActiveSession>, String> {
         self.get_active_session_at(Local::now())
     }
@@ -181,54 +247,9 @@ impl Database {
         &self,
         now: DateTime<Local>,
     ) -> Result<Option<ActiveSession>, String> {
-        let row = self
-            .conn
-            .query_row(
-                "SELECT a.project_id, p.name, p.color, a.task, a.started_at, a.accumulated_secs, a.resumed_at
-                 FROM active_session a
-                 JOIN projects p ON p.id = a.project_id
-                 WHERE a.singleton = 1",
-                [],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, i64>(5)?,
-                        row.get::<_, Option<String>>(6)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(|e| format!("failed to read active session: {e}"))?;
-
-        let Some((project_id, project_name, project_color, task, started_at, accumulated, resumed_at)) =
-            row
-        else {
-            return Ok(None);
-        };
-
-        let (status, elapsed_secs) = match resumed_at {
-            Some(ref ts) => {
-                let extra = DateTime::parse_from_rfc3339(ts)
-                    .map(|dt| (now - dt.with_timezone(&Local)).num_seconds().max(0))
-                    .unwrap_or(0);
-                (TimerStatus::Running, accumulated + extra)
-            }
-            None => (TimerStatus::Paused, accumulated),
-        };
-
-        Ok(Some(ActiveSession {
-            project_id,
-            project_name,
-            project_color,
-            task,
-            started_at,
-            status,
-            elapsed_secs,
-        }))
+        Ok(self
+            .get_cached_active_session()?
+            .map(|cached| cached.to_active_session(now)))
     }
 
     pub fn start_task(&self, project_id: i64, task: &str) -> Result<ActiveSession, String> {
@@ -349,26 +370,50 @@ impl Database {
             .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d").to_string())
             .unwrap_or_else(|_| now.format("%Y-%m-%d").to_string());
 
+        // Atomically insert time_entry and clear active_session in a single WAL commit.
         self.conn
-            .execute(
-                "INSERT INTO time_entries (project_id, task, started_at, ended_at, duration_secs, local_date)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    active.project_id,
-                    active.task,
-                    active.started_at,
-                    ended_at,
-                    duration_secs,
-                    local_date
-                ],
-            )
-            .map_err(|e| format!("failed to log finished task: {e}"))?;
+            .execute_batch("SAVEPOINT finish_task")
+            .map_err(|e| format!("failed to start finish transaction: {e}"))?;
 
-        let entry_id = self.conn.last_insert_rowid();
+        let write_result = (|| -> Result<i64, String> {
+            self.conn
+                .execute(
+                    "INSERT INTO time_entries (project_id, task, started_at, ended_at, duration_secs, local_date)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        active.project_id,
+                        active.task,
+                        active.started_at,
+                        ended_at,
+                        duration_secs,
+                        local_date
+                    ],
+                )
+                .map_err(|e| format!("failed to log finished task: {e}"))?;
 
-        self.conn
-            .execute("DELETE FROM active_session WHERE singleton = 1", [])
-            .map_err(|e| format!("failed to clear active session: {e}"))?;
+            let entry_id = self.conn.last_insert_rowid();
+
+            self.conn
+                .execute("DELETE FROM active_session WHERE singleton = 1", [])
+                .map_err(|e| format!("failed to clear active session: {e}"))?;
+
+            Ok(entry_id)
+        })();
+
+        let entry_id = match write_result {
+            Ok(id) => {
+                self.conn
+                    .execute_batch("RELEASE SAVEPOINT finish_task")
+                    .map_err(|e| format!("failed to commit finish transaction: {e}"))?;
+                id
+            }
+            Err(err) => {
+                let _ = self
+                    .conn
+                    .execute_batch("ROLLBACK TO SAVEPOINT finish_task; RELEASE SAVEPOINT finish_task");
+                return Err(err);
+            }
+        };
 
         let archived: i64 = self
             .conn
@@ -410,7 +455,7 @@ impl Database {
     fn list_recent_tasks(&self, limit: usize) -> Result<Vec<RecentTask>, String> {
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare_cached(
                 "SELECT te.project_id, p.name, p.color, te.task
                  FROM time_entries te
                  JOIN projects p ON p.id = te.project_id
@@ -511,7 +556,7 @@ impl Database {
     ) -> Result<Vec<TimeEntry>, String> {
         let mut stmt = self
             .conn
-            .prepare(
+            .prepare_cached(
                 "SELECT te.id, te.project_id, p.name, p.color, p.archived, te.task,
                         te.started_at, te.ended_at, te.duration_secs, te.local_date
                  FROM time_entries te
@@ -568,6 +613,7 @@ fn aggregate_entries(entries: &[TimeEntry]) -> (i64, Vec<ProjectTotal>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::TimerStatus;
     use chrono::TimeZone;
 
     fn local_dt(y: i32, m: u32, d: u32, h: u32, min: u32, s: u32) -> DateTime<Local> {
@@ -704,5 +750,27 @@ mod tests {
         assert_eq!(crate::models::format_timer_hms(0), "00:00");
         assert_eq!(crate::models::format_timer_hms(65), "01:05");
         assert_eq!(crate::models::format_timer_hms(3661), "01:01:01");
+    }
+
+    #[test]
+    fn cached_active_session_matches_database_and_shrink_memory_succeeds() {
+        let db = Database::open_in_memory().unwrap();
+        let proj = db.create_project("Core", "#16a34a").unwrap();
+        let t0 = local_dt(2026, 12, 19, 8, 30, 0);
+
+        db.start_task_at(proj.id, "Benchmark", t0).unwrap();
+        let cached = db.get_cached_active_session().unwrap().unwrap();
+        let t1 = t0 + Duration::seconds(125);
+        assert_eq!(
+            cached.to_active_session(t1),
+            db.get_active_session_at(t1).unwrap().unwrap()
+        );
+
+        db.toggle_pause_at(t1).unwrap();
+        let cached_paused = db.get_cached_active_session().unwrap().unwrap();
+        assert_eq!(cached_paused.status(), TimerStatus::Paused);
+        assert_eq!(cached_paused.elapsed_secs_at(t1 + Duration::minutes(10)), 125);
+
+        db.shrink_memory();
     }
 }

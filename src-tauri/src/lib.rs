@@ -1,12 +1,118 @@
 mod tray;
 
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
-use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
-use timea_core::{ActiveSession, AppStateSnapshot, Database, Project, Report, TimeEntry, TimerStatus};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
+use timea_core::{
+    ActiveSession, AppStateSnapshot, CachedActiveSession, Database, Project, Report,
+    SchedulerPolicy, SchedulerState, TimeEntry,
+};
 
-use crate::tray::{should_hide_on_blur, sync_tray, TraySyncState};
+use crate::tray::{PopoverState, TraySyncState};
+
+/// Keep a hidden popover WebView warm briefly for rapid re-opens, then destroy
+/// it completely so the OS reclaims the WebView / renderer RAM while running
+/// continuously in the menu bar.
+pub(crate) const IDLE_WEBVIEW_TTL: Duration = Duration::from_secs(15);
+
+pub(crate) struct RuntimeController {
+    state: Mutex<SchedulerState>,
+    cvar: Condvar,
+}
+
+impl RuntimeController {
+    fn new(active: Option<CachedActiveSession>) -> Self {
+        Self {
+            state: Mutex::new(SchedulerState::new(active)),
+            cvar: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn set_active(&self, active: Option<CachedActiveSession>) {
+        let mut state = self.state.lock().unwrap();
+        state.active = active;
+        self.cvar.notify_one();
+    }
+
+    pub(crate) fn set_window_visible(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.mark_window_visible();
+        self.cvar.notify_one();
+    }
+
+    pub(crate) fn set_window_hidden(&self, ttl: Duration) {
+        let mut state = self.state.lock().unwrap();
+        state.mark_window_hidden(ttl, Instant::now());
+        self.cvar.notify_one();
+    }
+
+    pub(crate) fn set_window_destroyed(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.mark_window_destroyed();
+        self.cvar.notify_one();
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn set_tray_hovered(&self, hovered: bool) {
+        let mut state = self.state.lock().unwrap();
+        if state.tray_hovered != hovered {
+            state.tray_hovered = hovered;
+            self.cvar.notify_one();
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn has_active_session(&self) -> bool {
+        self.state.lock().unwrap().active.is_some()
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn snapshot_active_session(&self) -> Option<ActiveSession> {
+        self.state
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .map(CachedActiveSession::to_active_session_now)
+    }
+
+    pub(crate) fn is_window_visible(&self) -> bool {
+        self.state.lock().unwrap().window_visible
+    }
+
+    fn shutdown(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.shutdown = true;
+        self.cvar.notify_all();
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PopoverBootPayload {
+    snapshot: AppStateSnapshot,
+    tab: Option<String>,
+}
+
+#[tauri::command]
+fn popover_boot(
+    db: State<'_, Mutex<Database>>,
+    popover: State<'_, Mutex<PopoverState>>,
+) -> Result<PopoverBootPayload, String> {
+    let snapshot = {
+        let guard = db.lock().unwrap();
+        guard.get_snapshot()?
+    };
+    let tab = popover.lock().unwrap().pending_tab.take();
+    Ok(PopoverBootPayload { snapshot, tab })
+}
+
+#[tauri::command]
+fn popover_ready(app: AppHandle) {
+    tray::complete_popover_show(&app);
+}
 
 #[tauri::command]
 fn get_state(db: State<'_, Mutex<Database>>) -> Result<AppStateSnapshot, String> {
@@ -16,50 +122,41 @@ fn get_state(db: State<'_, Mutex<Database>>) -> Result<AppStateSnapshot, String>
 
 #[tauri::command]
 fn create_project(
-    app: AppHandle,
     db: State<'_, Mutex<Database>>,
     name: String,
     color: String,
 ) -> Result<Project, String> {
-    let project = {
-        let guard = db.lock().unwrap();
-        guard.create_project(&name, &color)?
-    };
-    let _ = app.emit("state-changed", ());
-    Ok(project)
+    let guard = db.lock().unwrap();
+    guard.create_project(&name, &color)
 }
 
 #[tauri::command]
 fn set_project_archived(
-    app: AppHandle,
     db: State<'_, Mutex<Database>>,
     id: i64,
     archived: bool,
 ) -> Result<(), String> {
-    {
-        let guard = db.lock().unwrap();
-        guard.set_project_archived(id, archived)?;
-    }
-    let _ = app.emit("state-changed", ());
-    Ok(())
+    let guard = db.lock().unwrap();
+    guard.set_project_archived(id, archived)
 }
 
 #[tauri::command]
 fn start_task(
     app: AppHandle,
     db: State<'_, Mutex<Database>>,
+    runtime: State<'_, RuntimeController>,
     project_id: i64,
     task: String,
 ) -> Result<ActiveSession, String> {
-    let session = {
+    let (session, cached) = {
         let guard = db.lock().unwrap();
-        guard.start_task(project_id, &task)?
+        let session = guard.start_task(project_id, &task)?;
+        let cached = guard.get_cached_active_session().ok().flatten();
+        (session, cached)
     };
-    sync_tray(&app, Some(&session));
-    let _ = app.emit("state-changed", ());
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.hide();
-    }
+    runtime.set_active(cached);
+    tray::sync_tray(&app, Some(&session));
+    tray::hide_popover(&app);
     Ok(session)
 }
 
@@ -67,13 +164,16 @@ fn start_task(
 fn toggle_pause(
     app: AppHandle,
     db: State<'_, Mutex<Database>>,
+    runtime: State<'_, RuntimeController>,
 ) -> Result<Option<ActiveSession>, String> {
-    let session = {
+    let (session, cached) = {
         let guard = db.lock().unwrap();
-        guard.toggle_pause()?
+        let session = guard.toggle_pause()?;
+        let cached = guard.get_cached_active_session().ok().flatten();
+        (session, cached)
     };
-    sync_tray(&app, session.as_ref());
-    let _ = app.emit("state-changed", ());
+    runtime.set_active(cached);
+    tray::sync_tray(&app, session.as_ref());
     Ok(session)
 }
 
@@ -81,35 +181,36 @@ fn toggle_pause(
 fn finish_task(
     app: AppHandle,
     db: State<'_, Mutex<Database>>,
+    runtime: State<'_, RuntimeController>,
 ) -> Result<Option<TimeEntry>, String> {
     let entry = {
         let guard = db.lock().unwrap();
         guard.finish_task()?
     };
-    sync_tray(&app, None);
-    let _ = app.emit("state-changed", ());
+    runtime.set_active(None);
+    tray::sync_tray(&app, None);
     Ok(entry)
 }
 
 #[tauri::command]
-fn discard_task(app: AppHandle, db: State<'_, Mutex<Database>>) -> Result<(), String> {
+fn discard_task(
+    app: AppHandle,
+    db: State<'_, Mutex<Database>>,
+    runtime: State<'_, RuntimeController>,
+) -> Result<(), String> {
     {
         let guard = db.lock().unwrap();
         guard.discard_task()?;
     }
-    sync_tray(&app, None);
-    let _ = app.emit("state-changed", ());
+    runtime.set_active(None);
+    tray::sync_tray(&app, None);
     Ok(())
 }
 
 #[tauri::command]
-fn delete_entry(app: AppHandle, db: State<'_, Mutex<Database>>, id: i64) -> Result<(), String> {
-    {
-        let guard = db.lock().unwrap();
-        guard.delete_entry(id)?;
-    }
-    let _ = app.emit("state-changed", ());
-    Ok(())
+fn delete_entry(db: State<'_, Mutex<Database>>, id: i64) -> Result<(), String> {
+    let guard = db.lock().unwrap();
+    guard.delete_entry(id)
 }
 
 #[tauri::command]
@@ -126,9 +227,7 @@ fn get_weekly_report(db: State<'_, Mutex<Database>>, date: String) -> Result<Rep
 
 #[tauri::command]
 fn hide_window(app: AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.hide();
-    }
+    tray::hide_popover(&app);
 }
 
 #[tauri::command]
@@ -136,8 +235,106 @@ fn quit_app(app: AppHandle) {
     app.exit(0);
 }
 
+fn reclaim_process_memory(app: &AppHandle) {
+    if let Ok(guard) = app.state::<Mutex<Database>>().lock() {
+        guard.shrink_memory();
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // Return freed glibc heap arenas immediately to the OS after WebView teardown.
+        unsafe {
+            malloc_trim(0);
+        }
+    }
+}
+
+fn destroy_idle_webview(app: &AppHandle) {
+    let runtime = app.state::<RuntimeController>();
+    let popover = app.state::<Mutex<PopoverState>>();
+    let can_destroy = !runtime.is_window_visible() && !popover.lock().unwrap().creating;
+    if can_destroy {
+        if let Some(window) = app.get_webview_window("main") {
+            if !window.is_visible().unwrap_or(false) {
+                let _ = window.destroy();
+            }
+        }
+    }
+    reclaim_process_memory(app);
+}
+
+fn spawn_scheduler(app: AppHandle) {
+    let policy = SchedulerPolicy::current_platform();
+    std::thread::spawn(move || {
+        let runtime = app.state::<RuntimeController>();
+        loop {
+            let (should_destroy, tick_snapshot, emit_to_window, update_tray) = {
+                let mut state = runtime.state.lock().unwrap();
+                loop {
+                    if state.shutdown {
+                        return;
+                    }
+                    let now_mono = Instant::now();
+                    if state.is_webview_destroy_due(now_mono) {
+                        state.mark_window_destroyed();
+                        break (true, None, false, false);
+                    }
+                    match state.next_wait_now(policy, now_mono) {
+                        None => {
+                            // Completely idle / parked: 0 wakeups, 0% CPU.
+                            state = runtime.cvar.wait(state).unwrap();
+                        }
+                        Some(wait) => {
+                            let (guard, timeout_res) =
+                                runtime.cvar.wait_timeout(state, wait).unwrap();
+                            state = guard;
+                            if state.shutdown {
+                                return;
+                            }
+                            let now_mono = Instant::now();
+                            if state.is_webview_destroy_due(now_mono) {
+                                state.mark_window_destroyed();
+                                break (true, None, false, false);
+                            }
+                            if timeout_res.timed_out() && state.needs_tick(policy) {
+                                let snap = state
+                                    .active
+                                    .as_ref()
+                                    .map(CachedActiveSession::to_active_session_now);
+                                let visible = state.window_visible;
+                                let tray_needs_tick = match policy {
+                                    SchedulerPolicy::ContinuousTrayTitle => true,
+                                    SchedulerPolicy::OnDemandOnly => state.tray_hovered,
+                                };
+                                break (false, snap, visible, tray_needs_tick);
+                            }
+                        }
+                    }
+                }
+            };
+
+            if should_destroy {
+                destroy_idle_webview(&app);
+                continue;
+            }
+
+            if let Some(ref session) = tick_snapshot {
+                if update_tray {
+                    tray::sync_tray_tick(&app, session);
+                }
+                if emit_to_window {
+                    let _ = app.emit_to("main", "timer-tick", session.elapsed_secs);
+                }
+            }
+        }
+    });
+}
+
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .setup(|app| {
             // Keep Timea as a menu bar accessory on macOS (no Dock icon).
             #[cfg(target_os = "macos")]
@@ -151,46 +348,46 @@ pub fn run() {
                 .map_err(|e| format!("failed to resolve app data dir: {e}"))?;
             let db_path = data_dir.join("timea.db");
             let database = Database::open(&db_path)?;
-            let initial_session = database.get_active_session().ok().flatten();
+            let initial_cached = database.get_cached_active_session().ok().flatten();
+            let initial_session = initial_cached
+                .as_ref()
+                .map(CachedActiveSession::to_active_session_now);
+            database.shrink_memory();
 
             app.manage(Mutex::new(database));
+            app.manage(RuntimeController::new(initial_cached));
             app.manage(TraySyncState::default());
+            app.manage(Mutex::new(PopoverState::default()));
 
             tray::setup_tray(app.handle(), initial_session.as_ref())?;
-
-            // Background 1-second ticker keeps tray title/tooltip and open UI in sync.
-            let tick_handle = app.handle().clone();
-            std::thread::spawn(move || loop {
-                std::thread::sleep(Duration::from_secs(1));
-                let active = {
-                    let db_state = tick_handle.state::<Mutex<Database>>();
-                    let guard = db_state.lock().unwrap();
-                    guard.get_active_session().ok().flatten()
-                };
-
-                if let Some(ref session) = active {
-                    if session.status == TimerStatus::Running {
-                        sync_tray(&tick_handle, Some(session));
-                        let _ = tick_handle.emit("timer-tick", session);
-                    }
-                }
-            });
+            spawn_scheduler(app.handle().clone());
 
             Ok(())
         })
         .on_window_event(|window, event| match event {
             WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
-                let _ = window.hide();
+                tray::hide_popover(window.app_handle());
             }
             WindowEvent::Focused(false) => {
-                if should_hide_on_blur(window.app_handle()) {
-                    let _ = window.hide();
+                if window.is_visible().unwrap_or(false)
+                    && tray::should_hide_on_blur(window.app_handle())
+                {
+                    tray::hide_popover(window.app_handle());
                 }
+            }
+            WindowEvent::Destroyed => {
+                tray::on_window_destroyed(window.app_handle());
+                window
+                    .app_handle()
+                    .state::<RuntimeController>()
+                    .set_window_destroyed();
             }
             _ => {}
         })
         .invoke_handler(tauri::generate_handler![
+            popover_boot,
+            popover_ready,
             get_state,
             create_project,
             set_project_archived,
@@ -204,6 +401,19 @@ pub fn run() {
             hide_window,
             quit_app,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Timea");
+        .build(tauri::generate_context!())
+        .expect("error while building Timea");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::ExitRequested { api, code, .. } = event {
+            // Destroying the idle popover WebView closes the last window and fires
+            // ExitRequested with code == None. Keep the tray app alive unless the
+            // user explicitly quit via app.exit(...) (code.is_some()).
+            if code.is_none() {
+                api.prevent_exit();
+            } else {
+                app_handle.state::<RuntimeController>().shutdown();
+            }
+        }
+    });
 }
