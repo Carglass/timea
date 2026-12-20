@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#16a34a"/>
-  <text x="30" y="34" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="34" font-weight="700" fill="#ffffff">T</text>
-  <circle cx="51" cy="13" r="7" fill="#ffffff"/>
+  <path fill="#22b573" fill-rule="evenodd" d="
+    M32 2a30 30 0 1 1 0 60a30 30 0 1 1 0-60Z
+    M22 18Q22 13 27 16L49 29Q54 32 49 35L27 48Q22 51 22 46Z"/>
 </svg>

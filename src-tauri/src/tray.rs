@@ -64,7 +64,7 @@ pub fn setup_tray(app: &AppHandle, initial_session: Option<&ActiveSession>) -> t
         .unwrap_or(TimerStatus::Idle);
 
     #[allow(unused_mut)]
-    let mut builder = TrayIconBuilder::with_id(TRAY_ID).icon(tray_icon(initial_status));
+    let mut builder = TrayIconBuilder::with_id(TRAY_ID).icon_templated(tray_icon(initial_status));
 
     #[cfg(not(target_os = "linux"))]
     {
@@ -146,7 +146,7 @@ fn update_tray_visuals(app: &AppHandle, tray: &TrayIcon, session: Option<&Active
     };
 
     if status_changed {
-        let _ = tray.set_icon(Some(tray_icon(status)));
+        let _ = tray.set_icon_templated(Some(tray_icon(status)));
     }
 
     #[cfg(target_os = "linux")]
@@ -201,8 +201,7 @@ fn format_macos_title(session: Option<&ActiveSession>, nudge: bool) -> Option<St
         Some(s) => {
             let hms = format_timer_hms(s.elapsed_secs);
             match s.status {
-                TimerStatus::Running => Some(format!(" {hms}")),
-                TimerStatus::Paused => Some(format!(" ❚❚ {hms}")),
+                TimerStatus::Running | TimerStatus::Paused => Some(format!(" {hms}")),
                 TimerStatus::Idle => None,
             }
         }

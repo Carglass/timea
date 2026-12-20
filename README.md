@@ -8,8 +8,8 @@ Minimal cross-platform menu bar time tracker built with Tauri v2, Rust, and SQLi
 
 - **One-click time tracking:** Click the menu bar / tray icon to pick a project, type a task, and start.
 - **Always-visible status:**
-  - **Windows:** Distinct tray icons for idle (orange `T`), running (green `T` with active dot), and paused (amber pause bars), plus live elapsed time in the tray tooltip. Clicking the icon always opens the menu, where you can pause/resume or finish.
-  - **macOS:** Live timer readout (`MM:SS` / `HH:MM:SS`) in the menu bar. Clicking the icon always opens the menu, where you can pause/resume or finish.
+  - **Windows:** Distinct tray icons for idle (orange clock), running (green play triangle), and paused (amber pause bars), plus live elapsed time in the tray tooltip. Clicking the icon always opens the menu, where you can pause/resume or finish.
+  - **macOS:** Adaptive clock, play, and pause icons with a live timer (`MM:SS` / `HH:MM:SS`) in the menu bar. Clicking the icon always opens the menu, where you can pause/resume or finish.
   - **Linux (KDE / GNOME):** Live timer readout via AppIndicator/StatusNotifierItem with a quick menu for Pause/Resume, Finish & Log, Projects, and Reports.
 - **Fix forgotten timers:** Click "Started HH:MM ✎" on a running timer to move its start time, or use "Finish at an earlier time…" when you forgot to stop it. Times resolve to their most recent occurrence (today, or yesterday if that time is still ahead).
 - **Pauses on standby:** If the computer sleeps while a timer runs, Timea pauses it as of the moment it went to sleep (within ~20 s), so the time asleep isn't logged.
