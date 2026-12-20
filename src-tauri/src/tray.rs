@@ -5,52 +5,69 @@ use tauri::image::Image;
 use tauri::tray::{TrayIcon, TrayIconBuilder};
 #[cfg(not(target_os = "linux"))]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, Rect, WebviewWindow};
+use tauri::utils::config::BackgroundThrottlingPolicy;
+use tauri::{
+    AppHandle, Emitter, Manager, PhysicalPosition, Rect, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder,
+};
 
 #[cfg(target_os = "linux")]
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 
 use timea_core::{format_timer_hms, ActiveSession, Database, TimerStatus};
 
+use crate::{RuntimeController, IDLE_WEBVIEW_TTL};
+
 pub const TRAY_ID: &str = "timea-tray";
 
-const TRAY_IDLE_PNG: &[u8] = include_bytes!("../icons/tray-idle.png");
-const TRAY_RUNNING_PNG: &[u8] = include_bytes!("../icons/tray-running.png");
-const TRAY_PAUSED_PNG: &[u8] = include_bytes!("../icons/tray-paused.png");
+const POPOVER_WIDTH: f64 = 348.0;
+const POPOVER_HEIGHT: f64 = 484.0;
 
+#[derive(Default)]
 pub struct TraySyncState {
-    pub last_status: Mutex<Option<TimerStatus>>,
-    pub last_shown_at: Mutex<Option<Instant>>,
+    last_status: Mutex<Option<TimerStatus>>,
+    #[cfg(not(target_os = "windows"))]
+    last_title: Mutex<Option<String>>,
+    #[cfg(not(target_os = "linux"))]
+    last_tooltip: Mutex<Option<String>>,
+    #[cfg(target_os = "linux")]
+    last_menu_key: Mutex<Option<(TimerStatus, String, String)>>,
 }
 
-impl Default for TraySyncState {
-    fn default() -> Self {
-        Self {
-            last_status: Mutex::new(None),
-            last_shown_at: Mutex::new(None),
-        }
+#[derive(Default)]
+pub struct PopoverState {
+    pub creating: bool,
+    pub pending_rect: Option<Rect>,
+    pub pending_tab: Option<String>,
+    pub last_shown_at: Option<Instant>,
+}
+
+/// Compile-time decoded RGBA tray icons (zero runtime PNG decoding or heap allocations).
+fn tray_icon(status: TimerStatus) -> Image<'static> {
+    match status {
+        TimerStatus::Idle => tauri::include_image!("icons/tray-idle.png"),
+        TimerStatus::Running => tauri::include_image!("icons/tray-running.png"),
+        TimerStatus::Paused => tauri::include_image!("icons/tray-paused.png"),
     }
-}
-
-fn load_icon(status: TimerStatus) -> tauri::Result<Image<'static>> {
-    let bytes = match status {
-        TimerStatus::Idle => TRAY_IDLE_PNG,
-        TimerStatus::Running => TRAY_RUNNING_PNG,
-        TimerStatus::Paused => TRAY_PAUSED_PNG,
-    };
-    Image::from_bytes(bytes)
 }
 
 pub fn setup_tray(app: &AppHandle, initial_session: Option<&ActiveSession>) -> tauri::Result<()> {
     let initial_status = initial_session
         .map(|s| s.status)
         .unwrap_or(TimerStatus::Idle);
-    let icon = load_icon(initial_status)?;
 
     #[allow(unused_mut)]
-    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
-        .icon(icon)
-        .tooltip("Timea — Click to start tracking");
+    let mut builder = TrayIconBuilder::with_id(TRAY_ID).icon(tray_icon(initial_status));
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        builder = builder
+            .tooltip("Timea — Click to start tracking")
+            .show_menu_on_left_click(false)
+            .on_tray_icon_event(|tray, event| {
+                handle_tray_event(tray.app_handle(), event);
+            });
+    }
 
     #[cfg(target_os = "linux")]
     {
@@ -60,32 +77,49 @@ pub fn setup_tray(app: &AppHandle, initial_session: Option<&ActiveSession>) -> t
         });
     }
 
-    #[cfg(not(target_os = "linux"))]
-    {
-        builder = builder
-            .show_menu_on_left_click(false)
-            .on_tray_icon_event(|tray, event| {
-                handle_tray_click(tray.app_handle(), event);
-            });
-    }
-
     let tray = builder.build(app)?;
     update_tray_visuals(app, &tray, initial_session);
     Ok(())
 }
 
+/// Full tray sync on status/task transitions (icon, menu, title, tooltip).
 pub fn sync_tray(app: &AppHandle, session: Option<&ActiveSession>) {
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         update_tray_visuals(app, &tray, session);
     }
 }
 
+/// Minimal hot-path tray update called on 1-second ticks while running.
+/// Avoids touching icon, menu, or unchanged OS tray properties.
+pub fn sync_tray_tick(app: &AppHandle, session: &ActiveSession) {
+    let Some(tray) = app.tray_by_id(TRAY_ID) else {
+        return;
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        let title = format_macos_title(Some(session));
+        set_title_if_changed(app, &tray, title);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let title = format_linux_title(Some(session));
+        set_title_if_changed(app, &tray, title);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let tooltip = format_windows_tooltip(Some(session));
+        set_tooltip_if_changed(app, &tray, tooltip);
+    }
+}
+
 fn update_tray_visuals(app: &AppHandle, tray: &TrayIcon, session: Option<&ActiveSession>) {
     let status = session.map(|s| s.status).unwrap_or(TimerStatus::Idle);
+    let sync_state = app.state::<TraySyncState>();
 
-    // Swap icon (and Linux native menu) only on status transitions.
     let status_changed = {
-        let sync_state = app.state::<TraySyncState>();
         let mut last = sync_state.last_status.lock().unwrap();
         let changed = *last != Some(status);
         *last = Some(status);
@@ -93,20 +127,104 @@ fn update_tray_visuals(app: &AppHandle, tray: &TrayIcon, session: Option<&Active
     };
 
     if status_changed {
-        if let Ok(icon) = load_icon(status) {
-            let _ = tray.set_icon(Some(icon));
-        }
+        let _ = tray.set_icon(Some(tray_icon(status)));
+    }
 
-        #[cfg(target_os = "linux")]
-        {
+    #[cfg(target_os = "linux")]
+    {
+        let menu_key = match session {
+            Some(s) => (s.status, s.project_name.clone(), s.task.clone()),
+            None => (TimerStatus::Idle, String::new(), String::new()),
+        };
+        let menu_changed = {
+            let mut last = sync_state.last_menu_key.lock().unwrap();
+            let changed = last.as_ref() != Some(&menu_key);
+            if changed {
+                *last = Some(menu_key);
+            }
+            changed
+        };
+        if menu_changed {
             if let Ok(menu) = build_linux_menu(app, session) {
                 let _ = tray.set_menu(Some(menu));
             }
         }
+
+        // Note: tray-icon's GTK/AppIndicator backend ignores tooltips (no-op),
+        // so we skip set_tooltip on Linux to avoid wasted allocations and main-thread dispatches.
+        let title = format_linux_title(session);
+        set_title_if_changed(app, tray, title);
     }
 
-    // Update tooltip on all platforms (especially important on Windows).
-    let tooltip = match session {
+    #[cfg(target_os = "macos")]
+    {
+        // Live elapsed time is already shown in the menu bar title, so keep the
+        // tooltip static per session/status to avoid 2x AppKit layout passes/sec.
+        let tooltip = format_macos_tooltip(session);
+        set_tooltip_if_changed(app, tray, tooltip);
+
+        let title = format_macos_title(session);
+        set_title_if_changed(app, tray, title);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let tooltip = format_windows_tooltip(session);
+        set_tooltip_if_changed(app, tray, tooltip);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn format_macos_title(session: Option<&ActiveSession>) -> Option<String> {
+    match session {
+        None => None,
+        Some(s) => {
+            let hms = format_timer_hms(s.elapsed_secs);
+            match s.status {
+                TimerStatus::Running => Some(format!(" {hms}")),
+                TimerStatus::Paused => Some(format!(" ❚❚ {hms}")),
+                TimerStatus::Idle => None,
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn format_macos_tooltip(session: Option<&ActiveSession>) -> String {
+    match session {
+        None => "Timea — Click to start tracking".to_string(),
+        Some(s) => match s.status {
+            TimerStatus::Running => format!(
+                "Timea — {}: {}\nLeft-click to pause · Right-click for menu",
+                s.project_name, s.task
+            ),
+            TimerStatus::Paused => format!(
+                "Timea — Paused • {}: {}\nLeft-click to resume · Right-click for menu",
+                s.project_name, s.task
+            ),
+            TimerStatus::Idle => "Timea — Click to start tracking".to_string(),
+        },
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn format_linux_title(session: Option<&ActiveSession>) -> Option<String> {
+    match session {
+        None => Some(String::new()),
+        Some(s) => {
+            let hms = format_timer_hms(s.elapsed_secs);
+            match s.status {
+                TimerStatus::Running => Some(hms),
+                TimerStatus::Paused => Some(format!("❚❚ {hms}")),
+                TimerStatus::Idle => Some(String::new()),
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn format_windows_tooltip(session: Option<&ActiveSession>) -> String {
+    match session {
         None => "Timea — Click to start tracking".to_string(),
         Some(s) => {
             let hms = format_timer_hms(s.elapsed_secs);
@@ -122,81 +240,83 @@ fn update_tray_visuals(app: &AppHandle, tray: &TrayIcon, session: Option<&Active
                 TimerStatus::Idle => "Timea — Click to start tracking".to_string(),
             }
         }
-    };
-    let _ = tray.set_tooltip(Some(tooltip));
-
-    // Update menu bar / panel text on macOS and Linux (Windows uses icon + tooltip).
-    #[cfg(target_os = "macos")]
-    {
-        let title = match session {
-            None => None,
-            Some(s) => {
-                let hms = format_timer_hms(s.elapsed_secs);
-                match s.status {
-                    TimerStatus::Running => Some(format!(" {hms}")),
-                    TimerStatus::Paused => Some(format!(" ❚❚ {hms}")),
-                    TimerStatus::Idle => None,
-                }
-            }
-        };
-        let _ = tray.set_title(title);
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        let title = match session {
-            None => Some(String::new()),
-            Some(s) => {
-                let hms = format_timer_hms(s.elapsed_secs);
-                match s.status {
-                    TimerStatus::Running => Some(hms),
-                    TimerStatus::Paused => Some(format!("❚❚ {hms}")),
-                    TimerStatus::Idle => Some(String::new()),
-                }
-            }
-        };
-        let _ = tray.set_title(title);
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn handle_tray_click(app: &AppHandle, event: TrayIconEvent) {
-    let TrayIconEvent::Click {
-        button,
-        button_state: MouseButtonState::Up,
-        rect,
-        ..
-    } = event
-    else {
+#[cfg(not(target_os = "windows"))]
+fn set_title_if_changed(app: &AppHandle, tray: &TrayIcon, title: Option<String>) {
+    let sync_state = app.state::<TraySyncState>();
+    let mut last = sync_state.last_title.lock().unwrap();
+    if *last == title {
         return;
-    };
+    }
+    *last = title.clone();
+    drop(last);
+    let _ = tray.set_title(title);
+}
 
-    let db_mutex = app.state::<Mutex<Database>>();
+#[cfg(not(target_os = "linux"))]
+fn set_tooltip_if_changed(app: &AppHandle, tray: &TrayIcon, tooltip: String) {
+    let sync_state = app.state::<TraySyncState>();
+    let mut last = sync_state.last_tooltip.lock().unwrap();
+    if last.as_deref() == Some(tooltip.as_str()) {
+        return;
+    }
+    *last = Some(tooltip.clone());
+    drop(last);
+    let _ = tray.set_tooltip(Some(tooltip));
+}
 
-    match button {
-        MouseButton::Left => {
-            let active = {
-                let db = db_mutex.lock().unwrap();
-                db.get_active_session().ok().flatten()
-            };
-
-            if active.is_some() {
-                // Active timer: left-click immediately pauses or resumes.
-                let updated = {
-                    let db = db_mutex.lock().unwrap();
-                    db.toggle_pause().ok().flatten()
-                };
-                sync_tray(app, updated.as_ref());
-                let _ = app.emit("state-changed", ());
-            } else {
-                // Idle: left-click toggles the start-task popover.
-                toggle_popover(app, Some(rect), Some("timer"));
+#[cfg(not(target_os = "linux"))]
+fn handle_tray_event(app: &AppHandle, event: TrayIconEvent) {
+    match event {
+        #[cfg(target_os = "windows")]
+        TrayIconEvent::Enter { .. } => {
+            let runtime = app.state::<RuntimeController>();
+            let snap = runtime.snapshot_active_session();
+            if let Some(ref session) = snap {
+                sync_tray_tick(app, session);
             }
+            runtime.set_tray_hovered(true);
         }
-        MouseButton::Right => {
-            // Right-click always opens the popover menu (to finish/pause/discard or navigate).
-            show_popover(app, Some(rect), Some("timer"));
-            let _ = app.emit("state-changed", ());
+        #[cfg(target_os = "windows")]
+        TrayIconEvent::Leave { .. } => {
+            app.state::<RuntimeController>().set_tray_hovered(false);
+        }
+        TrayIconEvent::Click {
+            button,
+            button_state: MouseButtonState::Up,
+            rect,
+            ..
+        } => {
+            let runtime = app.state::<RuntimeController>();
+            match button {
+                MouseButton::Left => {
+                    if runtime.has_active_session() {
+                        // Active timer: left-click immediately pauses or resumes.
+                        let (updated, cached) = {
+                            let db_mutex = app.state::<Mutex<Database>>();
+                            let db = db_mutex.lock().unwrap();
+                            let updated = db.toggle_pause().ok().flatten();
+                            let cached = db.get_cached_active_session().ok().flatten();
+                            (updated, cached)
+                        };
+                        runtime.set_active(cached);
+                        sync_tray(app, updated.as_ref());
+                        if runtime.is_window_visible() {
+                            let _ = app.emit_to("main", "state-changed", ());
+                        }
+                    } else {
+                        // Idle: left-click toggles the start-task popover.
+                        toggle_popover(app, Some(rect), Some("timer"));
+                    }
+                }
+                MouseButton::Right => {
+                    // Right-click always opens the popover menu.
+                    show_popover(app, Some(rect), Some("timer"));
+                }
+                _ => {}
+            }
         }
         _ => {}
     }
@@ -223,14 +343,16 @@ fn build_linux_menu(
             "Resume Timer"
         };
         let toggle_item = MenuItem::with_id(app, "toggle_pause", toggle_label, true, None::<&str>)?;
-        let finish_item = MenuItem::with_id(app, "finish_now", "Finish & Log Task", true, None::<&str>)?;
+        let finish_item =
+            MenuItem::with_id(app, "finish_now", "Finish & Log Task", true, None::<&str>)?;
         let sep = PredefinedMenuItem::separator(app)?;
         menu.append_items(&[&status_item, &toggle_item, &finish_item, &sep])?;
     }
 
     let open_item = MenuItem::with_id(app, "open_timer", "Open Timea…", true, None::<&str>)?;
     let projects_item = MenuItem::with_id(app, "open_projects", "Projects", true, None::<&str>)?;
-    let reports_item = MenuItem::with_id(app, "open_reports", "Daily / Weekly Report", true, None::<&str>)?;
+    let reports_item =
+        MenuItem::with_id(app, "open_reports", "Daily / Weekly Report", true, None::<&str>)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit Timea", true, None::<&str>)?;
 
@@ -240,24 +362,31 @@ fn build_linux_menu(
 
 #[cfg(target_os = "linux")]
 fn handle_linux_menu_event(app: &AppHandle, id: &str) {
-    let db_mutex = app.state::<Mutex<Database>>();
+    let runtime = app.state::<RuntimeController>();
 
     match id {
         "toggle_pause" => {
-            let updated = {
+            let (updated, cached) = {
+                let db_mutex = app.state::<Mutex<Database>>();
                 let db = db_mutex.lock().unwrap();
-                db.toggle_pause().ok().flatten()
+                let updated = db.toggle_pause().ok().flatten();
+                let cached = db.get_cached_active_session().ok().flatten();
+                (updated, cached)
             };
+            runtime.set_active(cached);
             sync_tray(app, updated.as_ref());
-            let _ = app.emit("state-changed", ());
+            if runtime.is_window_visible() {
+                let _ = app.emit_to("main", "state-changed", ());
+            }
         }
         "finish_now" => {
             {
+                let db_mutex = app.state::<Mutex<Database>>();
                 let db = db_mutex.lock().unwrap();
                 let _ = db.finish_task();
             }
+            runtime.set_active(None);
             sync_tray(app, None);
-            let _ = app.emit("state-changed", ());
             show_popover(app, None, Some("reports"));
         }
         "open_timer" => show_popover(app, None, Some("timer")),
@@ -268,43 +397,148 @@ fn handle_linux_menu_event(app: &AppHandle, id: &str) {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(not(target_os = "linux"))]
 pub fn toggle_popover(app: &AppHandle, tray_rect: Option<Rect>, tab: Option<&str>) {
-    let Some(window) = app.get_webview_window("main") else {
-        return;
-    };
-    if window.is_visible().unwrap_or(false) {
+    if let Some(window) = app.get_webview_window("main") {
+        if window.is_visible().unwrap_or(false) {
+            hide_popover(app);
+            return;
+        }
+    }
+    show_popover(app, tray_rect, tab);
+}
+
+pub fn hide_popover(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
         let _ = window.hide();
-    } else {
-        show_popover(app, tray_rect, tab);
+        app.state::<RuntimeController>()
+            .set_window_hidden(IDLE_WEBVIEW_TTL);
     }
 }
 
 pub fn show_popover(app: &AppHandle, tray_rect: Option<Rect>, tab: Option<&str>) {
+    let popover_mutex = app.state::<Mutex<PopoverState>>();
+
+    if let Some(window) = app.get_webview_window("main") {
+        let is_creating = {
+            let mut state = popover_mutex.lock().unwrap();
+            if state.creating {
+                state.pending_rect = tray_rect;
+                state.pending_tab = tab.map(str::to_string);
+                true
+            } else {
+                state.pending_rect = None;
+                state.pending_tab = None;
+                state.last_shown_at = Some(Instant::now());
+                false
+            }
+        };
+
+        if is_creating {
+            return;
+        }
+
+        position_window(&window, tray_rect);
+        app.state::<RuntimeController>().set_window_visible();
+        let _ = app.emit_to("main", "popover-open", tab.unwrap_or(""));
+        let _ = window.show();
+        let _ = window.set_focus();
+        return;
+    }
+
+    // Cold path: no WebView exists yet (startup or after idle teardown).
+    // Build on a worker thread to avoid WebView2 deadlocks inside tray event handlers.
+    {
+        let mut state = popover_mutex.lock().unwrap();
+        state.pending_rect = tray_rect;
+        state.pending_tab = tab.map(str::to_string);
+        if state.creating {
+            return;
+        }
+        state.creating = true;
+    }
+
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        if build_popover_window(&app_handle).is_err() {
+            let popover_mutex = app_handle.state::<Mutex<PopoverState>>();
+            popover_mutex.lock().unwrap().creating = false;
+        }
+    });
+}
+
+fn build_popover_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
+    #[allow(unused_mut)]
+    let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title("Timea")
+        .inner_size(POPOVER_WIDTH, POPOVER_HEIGHT)
+        .resizable(false)
+        .fullscreen(false)
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .visible(false)
+        .shadow(true)
+        .incognito(true)
+        .disable_drag_drop_handler()
+        .zoom_hotkeys_enabled(false)
+        .browser_accelerator_keys(false)
+        .general_autofill_enabled(false)
+        .background_throttling(BackgroundThrottlingPolicy::Suspend);
+
+    #[cfg(target_os = "windows")]
+    {
+        builder = builder.additional_browser_args(
+            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+             --disable-background-networking \
+             --disable-component-update \
+             --disable-sync \
+             --no-first-run \
+             --disable-domain-reliability",
+        );
+    }
+
+    builder.build()
+}
+
+/// Called by the frontend once its initial render completes after a cold WebView launch.
+pub fn complete_popover_show(app: &AppHandle) {
+    let (pending_rect, late_tab) = {
+        let popover_mutex = app.state::<Mutex<PopoverState>>();
+        let mut state = popover_mutex.lock().unwrap();
+        state.creating = false;
+        state.last_shown_at = Some(Instant::now());
+        (state.pending_rect.take(), state.pending_tab.take())
+    };
+
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
 
-    position_window(&window, tray_rect);
-
-    {
-        let sync_state = app.state::<TraySyncState>();
-        let mut last_shown = sync_state.last_shown_at.lock().unwrap();
-        *last_shown = Some(Instant::now());
+    if !window.is_visible().unwrap_or(false) {
+        position_window(&window, pending_rect);
+        app.state::<RuntimeController>().set_window_visible();
+        let _ = window.show();
+        let _ = window.set_focus();
     }
 
-    if let Some(target_tab) = tab {
-        let _ = app.emit("navigate", target_tab);
+    if let Some(tab) = late_tab {
+        let _ = app.emit_to("main", "popover-open", tab);
     }
-    let _ = app.emit("state-changed", ());
-    let _ = window.show();
-    let _ = window.set_focus();
+}
+
+pub fn on_window_destroyed(app: &AppHandle) {
+    let popover_mutex = app.state::<Mutex<PopoverState>>();
+    let mut state = popover_mutex.lock().unwrap();
+    state.creating = false;
+    state.pending_rect = None;
+    state.pending_tab = None;
 }
 
 pub fn should_hide_on_blur(app: &AppHandle) -> bool {
-    let sync_state = app.state::<TraySyncState>();
-    let last_shown = sync_state.last_shown_at.lock().unwrap();
-    match *last_shown {
+    let popover_mutex = app.state::<Mutex<PopoverState>>();
+    let last_shown = popover_mutex.lock().unwrap().last_shown_at;
+    match last_shown {
         Some(ts) => ts.elapsed().as_millis() > 250,
         None => true,
     }
@@ -320,13 +554,11 @@ fn position_window(window: &WebviewWindow, tray_rect: Option<Rect>) {
     let scale = window.scale_factor().unwrap_or(1.0);
     let tray_pos = rect.position.to_physical::<f64>(scale);
     let tray_size = rect.size.to_physical::<f64>(scale);
-    let win_size = match window.outer_size() {
-        Ok(sz) => sz,
-        Err(_) => return,
+    let (win_w, win_h) = match window.outer_size() {
+        Ok(sz) if sz.width > 0 && sz.height > 0 => (sz.width as f64, sz.height as f64),
+        _ => (POPOVER_WIDTH * scale, POPOVER_HEIGHT * scale),
     };
 
-    let win_w = win_size.width as f64;
-    let win_h = win_size.height as f64;
     let margin = 8.0 * scale;
 
     // Pick monitor containing the tray click, falling back to primary monitor.

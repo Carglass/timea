@@ -35,6 +35,11 @@ export interface AppStateSnapshot {
   recentTasks: RecentTask[];
 }
 
+export interface PopoverBootPayload {
+  snapshot: AppStateSnapshot;
+  tab: string | null;
+}
+
 export interface TimeEntry {
   id: number;
   projectId: number;
@@ -76,6 +81,7 @@ const isTauriRuntime = () =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 // Browser fallback store so `pnpm dev` can also be previewed/tested outside Tauri.
+// Lazily instantiated so Tauri production builds allocate nothing for it.
 function createBrowserFallback() {
   const today = toLocalDateKey(new Date());
   const yesterday = shiftDateKey(today, -1);
@@ -289,58 +295,76 @@ function createBrowserFallback() {
   };
 }
 
-const fallback = createBrowserFallback();
+let fallbackInstance: ReturnType<typeof createBrowserFallback> | null = null;
+const getFallback = () => (fallbackInstance ??= createBrowserFallback());
 
 export const api = {
+  popoverBoot: async (): Promise<PopoverBootPayload> =>
+    isTauriRuntime()
+      ? invoke("popover_boot")
+      : { snapshot: await getFallback().getState(), tab: null },
+
+  popoverReady: (): Promise<void> =>
+    isTauriRuntime() ? invoke("popover_ready") : Promise.resolve(),
+
   getState: (): Promise<AppStateSnapshot> =>
-    isTauriRuntime() ? invoke("get_state") : fallback.getState(),
+    isTauriRuntime() ? invoke("get_state") : getFallback().getState(),
 
   createProject: (name: string, color: string): Promise<Project> =>
-    isTauriRuntime() ? invoke("create_project", { name, color }) : fallback.createProject(name, color),
+    isTauriRuntime()
+      ? invoke("create_project", { name, color })
+      : getFallback().createProject(name, color),
 
   setProjectArchived: (id: number, archived: boolean): Promise<void> =>
     isTauriRuntime()
       ? invoke("set_project_archived", { id, archived })
-      : fallback.setProjectArchived(id, archived),
+      : getFallback().setProjectArchived(id, archived),
 
   startTask: (projectId: number, task: string): Promise<ActiveSession> =>
-    isTauriRuntime() ? invoke("start_task", { projectId, task }) : fallback.startTask(projectId, task),
+    isTauriRuntime()
+      ? invoke("start_task", { projectId, task })
+      : getFallback().startTask(projectId, task),
 
   togglePause: (): Promise<ActiveSession | null> =>
-    isTauriRuntime() ? invoke("toggle_pause") : fallback.togglePause(),
+    isTauriRuntime() ? invoke("toggle_pause") : getFallback().togglePause(),
 
   finishTask: (): Promise<TimeEntry | null> =>
-    isTauriRuntime() ? invoke("finish_task") : fallback.finishTask(),
+    isTauriRuntime() ? invoke("finish_task") : getFallback().finishTask(),
 
   discardTask: (): Promise<void> =>
-    isTauriRuntime() ? invoke("discard_task") : fallback.discardTask(),
+    isTauriRuntime() ? invoke("discard_task") : getFallback().discardTask(),
 
   deleteEntry: (id: number): Promise<void> =>
-    isTauriRuntime() ? invoke("delete_entry", { id }) : fallback.deleteEntry(id),
+    isTauriRuntime() ? invoke("delete_entry", { id }) : getFallback().deleteEntry(id),
 
   getDailyReport: (date: string): Promise<Report> =>
-    isTauriRuntime() ? invoke("get_daily_report", { date }) : fallback.getDailyReport(date),
+    isTauriRuntime()
+      ? invoke("get_daily_report", { date })
+      : getFallback().getDailyReport(date),
 
   getWeeklyReport: (date: string): Promise<Report> =>
-    isTauriRuntime() ? invoke("get_weekly_report", { date }) : fallback.getWeeklyReport(date),
+    isTauriRuntime()
+      ? invoke("get_weekly_report", { date })
+      : getFallback().getWeeklyReport(date),
 
   hideWindow: (): Promise<void> =>
-    isTauriRuntime() ? invoke("hide_window") : fallback.hideWindow(),
+    isTauriRuntime() ? invoke("hide_window") : getFallback().hideWindow(),
 
   quitApp: (): Promise<void> =>
-    isTauriRuntime() ? invoke("quit_app") : fallback.quitApp(),
+    isTauriRuntime() ? invoke("quit_app") : getFallback().quitApp(),
 
-  onTimerTick: async (cb: (session: ActiveSession) => void): Promise<UnlistenFn> => {
+  onTimerTick: async (cb: (elapsedSecs: number) => void): Promise<UnlistenFn> => {
     if (!isTauriRuntime()) {
       const id = window.setInterval(async () => {
-        const s = await fallback.getState();
+        if (document.hidden) return;
+        const s = await getFallback().getState();
         if (s.activeSession && s.activeSession.status === "running") {
-          cb(s.activeSession);
+          cb(s.activeSession.elapsedSecs);
         }
       }, 1000);
       return () => window.clearInterval(id);
     }
-    return listen<ActiveSession>("timer-tick", (event) => cb(event.payload));
+    return listen<number>("timer-tick", (event) => cb(event.payload));
   },
 
   onStateChanged: async (cb: () => void): Promise<UnlistenFn> => {
@@ -348,8 +372,8 @@ export const api = {
     return listen("state-changed", () => cb());
   },
 
-  onNavigate: async (cb: (tab: string) => void): Promise<UnlistenFn> => {
+  onPopoverOpen: async (cb: (tab: string) => void): Promise<UnlistenFn> => {
     if (!isTauriRuntime()) return () => {};
-    return listen<string>("navigate", (event) => cb(event.payload));
+    return listen<string>("popover-open", (event) => cb(event.payload));
   },
 };
