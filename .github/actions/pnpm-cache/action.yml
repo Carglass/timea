@@ -1,0 +1,13 @@
+name: pnpm store cache
+description: Cache the pnpm store, keyed on OS and pnpm-lock.yaml. Run after jdx/mise-action so pnpm is on PATH.
+runs:
+  using: composite
+  steps:
+    - id: store
+      shell: bash
+      run: echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache@v4
+      with:
+        path: ${{ steps.store.outputs.path }}
+        key: pnpm-store-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+        restore-keys: pnpm-store-${{ runner.os }}-

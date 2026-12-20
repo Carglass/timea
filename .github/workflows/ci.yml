@@ -11,11 +11,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: jdx/mise-action@v5
         with:
-          node-version: 22
-          cache: pnpm
+          install_args: node pnpm # this job doesn't need Rust
+      - name: Check pnpm version matches packageManager
+        run: |
+          expected="$(node -p 'require("./package.json").packageManager')"
+          actual="pnpm@$(mise current pnpm)"
+          if [ "$expected" != "$actual" ]; then
+            echo "::error file=mise.toml::mise.toml pins $actual but package.json packageManager is $expected"
+            exit 1
+          fi
+      - uses: ./.github/actions/pnpm-cache
       - run: pnpm install --frozen-lockfile
       - run: pnpm test
       - run: pnpm build
@@ -35,12 +42,11 @@ jobs:
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: jdx/mise-action@v5
+      - uses: ./.github/actions/pnpm-cache
+      - name: Show toolchain versions
+        shell: bash
+        run: rustc --version && cargo clippy --version && node --version && pnpm --version
 
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
