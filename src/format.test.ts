@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  formatClockLabel,
   formatDurationHuman,
   formatShortDate,
   formatTimerHms,
+  resolveRecentTime,
   shiftDateKey,
+  toTimeInputValue,
 } from "./format";
 
 describe("formatTimerHms", () => {
@@ -39,5 +42,36 @@ describe("date helpers", () => {
   it("labels Today and Yesterday relative to reference date", () => {
     expect(formatShortDate("2026-12-19", "2026-12-19")).toBe("Today");
     expect(formatShortDate("2026-12-18", "2026-12-19")).toBe("Yesterday");
+  });
+});
+
+describe("resolveRecentTime", () => {
+  const now = new Date(2026, 11, 20, 9, 30, 0);
+
+  it("resolves earlier times to today", () => {
+    expect(resolveRecentTime("08:15", now)).toEqual(new Date(2026, 11, 20, 8, 15, 0));
+    expect(resolveRecentTime("09:30", now)).toEqual(new Date(2026, 11, 20, 9, 30, 0));
+  });
+
+  it("resolves times later than now to yesterday", () => {
+    expect(resolveRecentTime("17:45", now)).toEqual(new Date(2026, 11, 19, 17, 45, 0));
+  });
+
+  it("rejects malformed input", () => {
+    expect(resolveRecentTime("", now)).toBeNull();
+    expect(resolveRecentTime("25:00", now)).toBeNull();
+    expect(resolveRecentTime("9h30", now)).toBeNull();
+  });
+});
+
+describe("time labels", () => {
+  it("formats time input values with zero padding", () => {
+    expect(toTimeInputValue(new Date(2026, 0, 1, 7, 5))).toBe("07:05");
+  });
+
+  it("prefixes the day only when not today", () => {
+    const now = new Date(2026, 11, 20, 9, 30, 0);
+    expect(formatClockLabel(new Date(2026, 11, 20, 8, 0).toISOString(), now)).not.toMatch(/Yesterday/);
+    expect(formatClockLabel(new Date(2026, 11, 19, 16, 0).toISOString(), now)).toMatch(/^Yesterday /);
   });
 });

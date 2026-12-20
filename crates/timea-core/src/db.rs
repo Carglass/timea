@@ -359,20 +359,109 @@ impl Database {
         self.get_active_session_at(now)
     }
 
+    /// Pause a running session as of `paused_at` (which may be in the past, e.g.
+    /// the moment the machine went to standby). No-op if nothing is running.
+    /// Returns `true` if a running session was paused.
+    pub fn pause_running_at(&self, paused_at: DateTime<Local>) -> Result<bool, String> {
+        let Some(cached) = self.get_cached_active_session()? else {
+            return Ok(false);
+        };
+        if cached.resumed_at.is_none() {
+            return Ok(false);
+        }
+        let new_accum = cached.elapsed_secs_at(paused_at);
+        self.conn
+            .execute(
+                "UPDATE active_session SET accumulated_secs = ?1, resumed_at = NULL WHERE singleton = 1",
+                params![new_accum],
+            )
+            .map_err(|e| format!("failed to pause session: {e}"))?;
+        Ok(true)
+    }
+
+    /// Override when the active session started. Tracked time shifts by the
+    /// same amount (an earlier start adds time, a later start removes it), so
+    /// existing pauses are preserved. The uninterrupted stretch since the last
+    /// resume is kept, and tracked time never exceeds the wall-clock span.
+    pub fn set_active_start_at(
+        &self,
+        started_at: DateTime<Local>,
+        now: DateTime<Local>,
+    ) -> Result<Option<ActiveSession>, String> {
+        let Some(cached) = self.get_cached_active_session()? else {
+            return Ok(None);
+        };
+        if started_at > now {
+            return Err("Start time cannot be in the future".to_string());
+        }
+        let old_start = parse_local(&cached.started_at).unwrap_or(now);
+        let delta = (old_start - started_at).num_seconds();
+
+        let (accumulated, resumed_at) = match cached.resumed_at {
+            Some(resumed) if resumed > started_at => {
+                let cap = (resumed - started_at).num_seconds();
+                let accum = (cached.accumulated_secs + delta).clamp(0, cap);
+                (accum, Some(resumed))
+            }
+            // New start falls inside the current running stretch.
+            Some(_) => (0, Some(started_at)),
+            None => {
+                let cap = (now - started_at).num_seconds();
+                ((cached.accumulated_secs + delta).clamp(0, cap), None)
+            }
+        };
+
+        self.conn
+            .execute(
+                "UPDATE active_session SET started_at = ?1, accumulated_secs = ?2, resumed_at = ?3
+                 WHERE singleton = 1",
+                params![
+                    started_at.to_rfc3339(),
+                    accumulated,
+                    resumed_at.map(|r| r.to_rfc3339())
+                ],
+            )
+            .map_err(|e| format!("failed to update start time: {e}"))?;
+
+        self.get_active_session_at(now)
+    }
+
     pub fn finish_task(&self) -> Result<Option<TimeEntry>, String> {
         self.finish_task_at(Local::now())
     }
 
     pub fn finish_task_at(&self, now: DateTime<Local>) -> Result<Option<TimeEntry>, String> {
-        let Some(active) = self.get_active_session_at(now)? else {
+        self.finish_task_ending_at(now, now)
+    }
+
+    /// Finish the active session as if it had ended at `ended_at` (for when the
+    /// user forgot to stop the timer). `ended_at` must lie between the session
+    /// start and `now`; the logged duration never exceeds the wall-clock span.
+    pub fn finish_task_ending_at(
+        &self,
+        ended_at: DateTime<Local>,
+        now: DateTime<Local>,
+    ) -> Result<Option<TimeEntry>, String> {
+        let Some(cached) = self.get_cached_active_session()? else {
             return Ok(None);
         };
+        if ended_at > now {
+            return Err("End time cannot be in the future".to_string());
+        }
+        let started = parse_local(&cached.started_at);
+        if started.is_some_and(|s| ended_at <= s) {
+            return Err("End time must be after the start time".to_string());
+        }
 
-        let duration_secs = active.elapsed_secs.max(1);
-        let ended_at = now.to_rfc3339();
-        let local_date = DateTime::parse_from_rfc3339(&active.started_at)
-            .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d").to_string())
-            .unwrap_or_else(|_| now.format("%Y-%m-%d").to_string());
+        let span_secs = started
+            .map(|s| (ended_at - s).num_seconds())
+            .unwrap_or(i64::MAX);
+        let active = cached.to_active_session(ended_at);
+        let duration_secs = active.elapsed_secs.min(span_secs).max(1);
+        let ended_at = ended_at.to_rfc3339();
+        let local_date = started
+            .map(|dt| dt.format("%Y-%m-%d").to_string())
+            .unwrap_or_else(|| now.format("%Y-%m-%d").to_string());
 
         // Atomically insert time_entry and clear active_session in a single WAL commit.
         self.conn
@@ -592,6 +681,13 @@ impl Database {
     }
 }
 
+/// Parse a stored RFC3339 timestamp into local time.
+pub fn parse_local(ts: &str) -> Option<DateTime<Local>> {
+    DateTime::parse_from_rfc3339(ts)
+        .ok()
+        .map(|dt| dt.with_timezone(&Local))
+}
+
 fn aggregate_entries(entries: &[TimeEntry]) -> (i64, Vec<ProjectTotal>) {
     let mut total_secs = 0i64;
     let mut map: HashMap<i64, ProjectTotal> = HashMap::new();
@@ -783,5 +879,117 @@ mod tests {
         );
 
         db.shrink_memory();
+    }
+
+    #[test]
+    fn pause_running_at_backdates_pause_to_standby_start() {
+        let db = Database::open_in_memory().unwrap();
+        let proj = db.create_project("Sleepy", "#16a34a").unwrap();
+        let t0 = local_dt(2026, 12, 19, 9, 0, 0);
+        db.start_task_at(proj.id, "Work", t0).unwrap();
+
+        // Machine slept at 09:20 and woke at 11:00: only 20 minutes count.
+        let slept_at = t0 + Duration::minutes(20);
+        assert!(db.pause_running_at(slept_at).unwrap());
+        let s = db
+            .get_active_session_at(t0 + Duration::hours(2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(s.status, TimerStatus::Paused);
+        assert_eq!(s.elapsed_secs, 1200);
+
+        // Already paused / nothing active -> no-op
+        assert!(!db.pause_running_at(slept_at).unwrap());
+        db.discard_task().unwrap();
+        assert!(!db.pause_running_at(slept_at).unwrap());
+    }
+
+    #[test]
+    fn set_active_start_shifts_elapsed_and_keeps_pauses() {
+        let db = Database::open_in_memory().unwrap();
+        let proj = db.create_project("Late", "#2563eb").unwrap();
+        let t0 = local_dt(2026, 12, 19, 10, 0, 0);
+        db.start_task_at(proj.id, "Forgot to start", t0).unwrap();
+
+        // Pause 10:10-10:30, resume, now is 10:40 -> 20 min tracked.
+        db.toggle_pause_at(t0 + Duration::minutes(10)).unwrap();
+        db.toggle_pause_at(t0 + Duration::minutes(30)).unwrap();
+        let now = t0 + Duration::minutes(40);
+        assert_eq!(
+            db.get_active_session_at(now).unwrap().unwrap().elapsed_secs,
+            1200
+        );
+
+        // Actually started at 09:45 -> +15 min, still running.
+        let s = db
+            .set_active_start_at(t0 - Duration::minutes(15), now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(s.status, TimerStatus::Running);
+        assert_eq!(s.elapsed_secs, 2100);
+        assert_eq!(s.started_at, (t0 - Duration::minutes(15)).to_rfc3339());
+        // Keeps counting afterwards.
+        assert_eq!(
+            db.get_active_session_at(now + Duration::minutes(5))
+                .unwrap()
+                .unwrap()
+                .elapsed_secs,
+            2400
+        );
+
+        // Later start trims time, but never below zero / beyond wall span.
+        let s = db
+            .set_active_start_at(now - Duration::minutes(2), now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(s.elapsed_secs, 120);
+
+        // Future start rejected.
+        assert!(db
+            .set_active_start_at(now + Duration::minutes(1), now)
+            .is_err());
+    }
+
+    #[test]
+    fn finish_with_earlier_end_time_logs_only_time_until_then() {
+        let db = Database::open_in_memory().unwrap();
+        let proj = db.create_project("Overrun", "#9333ea").unwrap();
+        let t0 = local_dt(2026, 12, 18, 16, 0, 0);
+        db.start_task_at(proj.id, "Left it running", t0).unwrap();
+
+        let now = t0 + Duration::hours(17);
+        // Before start / in the future -> rejected
+        assert!(db
+            .finish_task_ending_at(t0 - Duration::minutes(1), now)
+            .is_err());
+        assert!(db
+            .finish_task_ending_at(now + Duration::minutes(1), now)
+            .is_err());
+
+        let entry = db
+            .finish_task_ending_at(t0 + Duration::minutes(90), now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.duration_secs, 5400);
+        assert_eq!(entry.ended_at, (t0 + Duration::minutes(90)).to_rfc3339());
+        assert_eq!(entry.local_date, "2026-12-18");
+        assert!(db.get_active_session_at(now).unwrap().is_none());
+    }
+
+    #[test]
+    fn finish_with_end_time_caps_duration_to_wall_span_when_paused() {
+        let db = Database::open_in_memory().unwrap();
+        let proj = db.create_project("Paused", "#9333ea").unwrap();
+        let t0 = local_dt(2026, 12, 18, 9, 0, 0);
+        db.start_task_at(proj.id, "Work", t0).unwrap();
+        // 60 min tracked, then paused.
+        db.toggle_pause_at(t0 + Duration::minutes(60)).unwrap();
+        let now = t0 + Duration::hours(3);
+        // Ending at 09:30 can log at most 30 min.
+        let entry = db
+            .finish_task_ending_at(t0 + Duration::minutes(30), now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.duration_secs, 1800);
     }
 }

@@ -2,13 +2,16 @@ import "./styles.css";
 import { api, type AppStateSnapshot, type Report } from "./api";
 import {
   escapeHtml,
+  formatClockLabel,
   formatClockRange,
   formatDurationHuman,
   formatShortDate,
   formatTimerHms,
   formatWeekRange,
+  resolveRecentTime,
   shiftDateKey,
   toLocalDateKey,
+  toTimeInputValue,
 } from "./format";
 
 const COLOR_PALETTE = [
@@ -24,6 +27,9 @@ const COLOR_PALETTE = [
 
 type TabId = "timer" | "projects" | "reports";
 
+/** Which timestamp of the active session is being corrected inline. */
+type TimeEdit = "start" | "end" | null;
+
 interface UiState {
   tab: TabId;
   snapshot: AppStateSnapshot;
@@ -36,6 +42,8 @@ interface UiState {
   reportDate: string;
   report: Report | null;
   toast: string;
+  timeEdit: TimeEdit;
+  timeDraft: string;
 }
 
 const ui: UiState = {
@@ -50,6 +58,8 @@ const ui: UiState = {
   reportDate: toLocalDateKey(new Date()),
   report: null,
   toast: "",
+  timeEdit: null,
+  timeDraft: "",
 };
 
 let toastTimer: number | null = null;
@@ -157,9 +167,46 @@ async function handleTogglePause() {
   }
 }
 
-async function handleFinishTask() {
+function openTimeEdit(kind: Exclude<TimeEdit, null>) {
+  const active = ui.snapshot.activeSession;
+  if (!active) return;
+  ui.timeEdit = kind;
+  ui.timeDraft = toTimeInputValue(kind === "start" ? new Date(active.startedAt) : new Date());
+  render();
+  const input = document.getElementById("timeEditInput") as HTMLInputElement | null;
+  input?.focus();
+}
+
+function closeTimeEdit() {
+  ui.timeEdit = null;
+  ui.timeDraft = "";
+  render();
+}
+
+async function handleSaveTimeEdit() {
+  const at = resolveRecentTime(ui.timeDraft, new Date());
+  if (!at) {
+    setToast("Enter a time like 09:30");
+    return;
+  }
+  if (ui.timeEdit === "end") {
+    await handleFinishTask(at.toISOString());
+    return;
+  }
   try {
-    const entry = await api.finishTask();
+    ui.snapshot.activeSession = await api.setStartTime(at.toISOString());
+    ui.timeEdit = null;
+    render();
+    setToast(`Start moved to ${formatClockLabel(at.toISOString())}`);
+  } catch (err) {
+    setToast(String(err));
+  }
+}
+
+async function handleFinishTask(endedAt?: string) {
+  try {
+    const entry = await api.finishTask(endedAt);
+    ui.timeEdit = null;
     ui.tab = "reports";
     ui.reportMode = "daily";
     ui.reportDate = toLocalDateKey(new Date());
@@ -203,6 +250,16 @@ function renderTimerTab(): string {
   const active = ui.snapshot.activeSession;
   if (active) {
     const isRunning = active.status === "running";
+    const editing = ui.timeEdit;
+    const editRow = editing
+      ? `
+        <div class="time-edit">
+          <label class="time-edit-label" for="timeEditInput">${editing === "start" ? "Started at" : "Finished at"}</label>
+          <input id="timeEditInput" class="input time-input" type="time" value="${escapeHtml(ui.timeDraft)}" />
+          <button type="button" class="btn-secondary" id="btnSaveTime">${editing === "start" ? "Save" : "Log"}</button>
+          <button type="button" class="mini-btn" id="btnCancelTime">Cancel</button>
+        </div>`
+      : "";
     return `
       <div class="active-card">
         <div class="active-top">
@@ -214,14 +271,23 @@ function renderTimerTab(): string {
         </div>
         <div class="active-task">${escapeHtml(active.task)}</div>
         <div class="big-timer" id="bigTimer">${formatTimerHms(active.elapsedSecs)}</div>
+        <button type="button" class="mini-btn started-btn" id="btnEditStart" title="Change when this timer started">
+          Started ${escapeHtml(formatClockLabel(active.startedAt))} ✎
+        </button>
       </div>
+      ${editRow}
       <div class="btn-row">
         <button class="btn-secondary" id="btnTogglePause" type="button">
           ${isRunning ? "❚❚ Pause" : "▶ Resume"}
         </button>
         <button class="btn-primary" id="btnFinish" type="button">✓ Finish</button>
       </div>
-      <button class="btn-danger-ghost" id="btnDiscard" type="button">Discard session</button>
+      <div class="secondary-actions">
+        <button class="mini-btn" id="btnFinishEarlier" type="button" title="Forgot to stop? Log it as ending earlier">
+          Finish at an earlier time…
+        </button>
+        <button class="btn-danger-ghost" id="btnDiscard" type="button">Discard session</button>
+      </div>
     `;
   }
 
@@ -573,6 +639,26 @@ function mountShell() {
       return;
     }
 
+    if (target.id === "btnEditStart") {
+      openTimeEdit("start");
+      return;
+    }
+
+    if (target.id === "btnFinishEarlier") {
+      openTimeEdit("end");
+      return;
+    }
+
+    if (target.id === "btnSaveTime") {
+      void handleSaveTimeEdit();
+      return;
+    }
+
+    if (target.id === "btnCancelTime") {
+      closeTimeEdit();
+      return;
+    }
+
     if (target.id === "btnDiscard") {
       void handleDiscardTask();
       return;
@@ -652,6 +738,8 @@ function mountShell() {
       ui.taskDraft = el.value;
     } else if (el.id === "newProjInput") {
       ui.newProjectName = el.value;
+    } else if (el.id === "timeEditInput") {
+      ui.timeDraft = el.value;
     }
   });
 
@@ -663,6 +751,8 @@ function mountShell() {
       void handleStartTask();
     } else if (el.id === "newProjInput") {
       void handleCreateProject();
+    } else if (el.id === "timeEditInput") {
+      void handleSaveTimeEdit();
     }
   });
 
@@ -690,6 +780,10 @@ function render() {
 
 window.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
+    if (ui.timeEdit) {
+      closeTimeEdit();
+      return;
+    }
     void api.hideWindow();
   }
 });
@@ -701,6 +795,7 @@ document.addEventListener("visibilitychange", () => {
     footerStatusEl.textContent = "Esc to close";
     footerStatusEl.classList.remove("footer-toast");
     ui.report = null;
+    ui.timeEdit = null;
   }
 });
 
