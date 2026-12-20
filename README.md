@@ -17,6 +17,22 @@ Minimal cross-platform menu bar time tracker built with Tauri v2, Rust, and SQLi
 
 ## Development
 
+Tool versions (Rust with rustfmt + clippy, Node, pnpm) are pinned in [`mise.toml`](mise.toml) and used by CI too.
+
+1. Install [mise](https://mise.jdx.dev/getting-started.html) and [activate it in your shell](https://mise.jdx.dev/getting-started.html#activate-mise) (or prefix commands with `mise exec --`).
+2. Install the pinned tools from the repo root:
+
+   ```bash
+   mise trust   # first time only
+   mise install
+   ```
+
+3. Install the Tauri [system dependencies](https://v2.tauri.app/start/prerequisites/#system-dependencies) for your OS (e.g. WebKitGTK on Linux).
+
+To bump a tool, edit `mise.toml` (or run `mise use rust@<version>`) and commit it. For pnpm, change `packageManager` in `package.json` first: it is the source of truth that pnpm itself enforces, and CI fails if `mise.toml` pins a different pnpm.
+
+Then:
+
 ```bash
 pnpm install
 pnpm test

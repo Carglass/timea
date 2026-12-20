@@ -1,0 +1,10 @@
+# Tool versions for local development and CI (jdx/mise-action).
+# Run `mise install` after cloning or when this file changes.
+#
+# pnpm: package.json "packageManager" is the source of truth, because pnpm
+# itself enforces it. Keep the version below identical; CI fails if they differ.
+
+[tools]
+rust = { version = "1.100.1", components = ["rustfmt", "clippy"] }
+node = "22"
+pnpm = "12.25.1"
