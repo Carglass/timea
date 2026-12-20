@@ -6,5 +6,5 @@
 
 [tools]
 rust = { version = "1.100.1", components = ["rustfmt", "clippy"] }
-node = "26"
+node = "26.15.1" # >= 26.15.0 required: Dec 2026 security release
 pnpm = "12.25.1"
