@@ -63,11 +63,6 @@ impl RuntimeController {
         }
     }
 
-    #[cfg(not(target_os = "linux"))]
-    pub(crate) fn has_active_session(&self) -> bool {
-        self.state.lock().unwrap().active.is_some()
-    }
-
     #[cfg(target_os = "windows")]
     pub(crate) fn snapshot_active_session(&self) -> Option<ActiveSession> {
         self.state

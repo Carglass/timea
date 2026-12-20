@@ -14,7 +14,9 @@ use tauri::{
 #[cfg(target_os = "linux")]
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 
-use timea_core::{format_timer_hms, ActiveSession, Database, TimerStatus};
+#[cfg(target_os = "linux")]
+use timea_core::Database;
+use timea_core::{format_timer_hms, ActiveSession, TimerStatus};
 
 use crate::{RuntimeController, IDLE_WEBVIEW_TTL};
 
@@ -195,11 +197,11 @@ fn format_macos_tooltip(session: Option<&ActiveSession>) -> String {
         None => "Timea — Click to start tracking".to_string(),
         Some(s) => match s.status {
             TimerStatus::Running => format!(
-                "Timea — {}: {}\nLeft-click to pause · Right-click for menu",
+                "Timea — {}: {}\nClick to open menu",
                 s.project_name, s.task
             ),
             TimerStatus::Paused => format!(
-                "Timea — Paused • {}: {}\nLeft-click to resume · Right-click for menu",
+                "Timea — Paused • {}: {}\nClick to open menu",
                 s.project_name, s.task
             ),
             TimerStatus::Idle => "Timea — Click to start tracking".to_string(),
@@ -230,11 +232,11 @@ fn format_windows_tooltip(session: Option<&ActiveSession>) -> String {
             let hms = format_timer_hms(s.elapsed_secs);
             match s.status {
                 TimerStatus::Running => format!(
-                    "Timea — {hms} • {}: {}\nLeft-click to pause · Right-click for menu",
+                    "Timea — {hms} • {}: {}\nClick to open menu",
                     s.project_name, s.task
                 ),
                 TimerStatus::Paused => format!(
-                    "Timea — Paused {hms} • {}: {}\nLeft-click to resume · Right-click for menu",
+                    "Timea — Paused {hms} • {}: {}\nClick to open menu",
                     s.project_name, s.task
                 ),
                 TimerStatus::Idle => "Timea — Click to start tracking".to_string(),
@@ -289,32 +291,11 @@ fn handle_tray_event(app: &AppHandle, event: TrayIconEvent) {
             rect,
             ..
         } => {
-            let runtime = app.state::<RuntimeController>();
             match button {
-                MouseButton::Left => {
-                    if runtime.has_active_session() {
-                        // Active timer: left-click immediately pauses or resumes.
-                        let (updated, cached) = {
-                            let db_mutex = app.state::<Mutex<Database>>();
-                            let db = db_mutex.lock().unwrap();
-                            let updated = db.toggle_pause().ok().flatten();
-                            let cached = db.get_cached_active_session().ok().flatten();
-                            (updated, cached)
-                        };
-                        runtime.set_active(cached);
-                        sync_tray(app, updated.as_ref());
-                        if runtime.is_window_visible() {
-                            let _ = app.emit_to("main", "state-changed", ());
-                        }
-                    } else {
-                        // Idle: left-click toggles the start-task popover.
-                        toggle_popover(app, Some(rect), Some("timer"));
-                    }
-                }
-                MouseButton::Right => {
-                    // Right-click always opens the popover menu.
-                    show_popover(app, Some(rect), Some("timer"));
-                }
+                // Left-click always toggles the popover menu; pausing is done from the menu.
+                MouseButton::Left => toggle_popover(app, Some(rect), Some("timer")),
+                // Right-click always opens the popover menu.
+                MouseButton::Right => show_popover(app, Some(rect), Some("timer")),
                 _ => {}
             }
         }
