@@ -5,6 +5,6 @@
 # itself enforces it. Keep the version below identical; CI fails if they differ.
 
 [tools]
-rust = { version = "1.100.1", components = ["rustfmt", "clippy"] }
+rust = "1.100.1"
 node = "22"
 pnpm = "12.25.1"
