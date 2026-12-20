@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -18,6 +19,8 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use timea_core::Database;
 use timea_core::{format_timer_hms, ActiveSession, TimerStatus};
 
+#[cfg(target_os = "linux")]
+use crate::apply_active;
 use crate::{RuntimeController, IDLE_WEBVIEW_TTL};
 
 pub const TRAY_ID: &str = "timea-tray";
@@ -28,6 +31,8 @@ const POPOVER_HEIGHT: f64 = 484.0;
 #[derive(Default)]
 pub struct TraySyncState {
     last_status: Mutex<Option<TimerStatus>>,
+    /// Computer in use with nothing being tracked: show a quiet hint.
+    nudge: AtomicBool,
     #[cfg(not(target_os = "windows"))]
     last_title: Mutex<Option<String>>,
     #[cfg(not(target_os = "linux"))]
@@ -91,6 +96,17 @@ pub fn sync_tray(app: &AppHandle, session: Option<&ActiveSession>) {
     }
 }
 
+/// Toggle the quiet "not tracking" hint shown while the computer is in use and
+/// no timer is running.
+pub fn set_nudge(app: &AppHandle, nudge: bool) {
+    let sync_state = app.state::<TraySyncState>();
+    if sync_state.nudge.swap(nudge, Ordering::Relaxed) == nudge {
+        return;
+    }
+    let session = app.state::<RuntimeController>().snapshot_active_session();
+    sync_tray(app, session.as_ref());
+}
+
 /// Minimal hot-path tray update called on 1-second ticks while running.
 /// Avoids touching icon, menu, or unchanged OS tray properties.
 pub fn sync_tray_tick(app: &AppHandle, session: &ActiveSession) {
@@ -100,19 +116,19 @@ pub fn sync_tray_tick(app: &AppHandle, session: &ActiveSession) {
 
     #[cfg(target_os = "macos")]
     {
-        let title = format_macos_title(Some(session));
+        let title = format_macos_title(Some(session), false);
         set_title_if_changed(app, &tray, title);
     }
 
     #[cfg(target_os = "linux")]
     {
-        let title = format_linux_title(Some(session));
+        let title = format_linux_title(Some(session), false);
         set_title_if_changed(app, &tray, title);
     }
 
     #[cfg(target_os = "windows")]
     {
-        let tooltip = format_windows_tooltip(Some(session));
+        let tooltip = format_windows_tooltip(Some(session), false);
         set_tooltip_if_changed(app, &tray, tooltip);
     }
 }
@@ -120,6 +136,7 @@ pub fn sync_tray_tick(app: &AppHandle, session: &ActiveSession) {
 fn update_tray_visuals(app: &AppHandle, tray: &TrayIcon, session: Option<&ActiveSession>) {
     let status = session.map(|s| s.status).unwrap_or(TimerStatus::Idle);
     let sync_state = app.state::<TraySyncState>();
+    let nudge = sync_state.nudge.load(Ordering::Relaxed);
 
     let status_changed = {
         let mut last = sync_state.last_status.lock().unwrap();
@@ -154,7 +171,7 @@ fn update_tray_visuals(app: &AppHandle, tray: &TrayIcon, session: Option<&Active
 
         // Note: tray-icon's GTK/AppIndicator backend ignores tooltips (no-op),
         // so we skip set_tooltip on Linux to avoid wasted allocations and main-thread dispatches.
-        let title = format_linux_title(session);
+        let title = format_linux_title(session, nudge);
         set_title_if_changed(app, tray, title);
     }
 
@@ -165,20 +182,21 @@ fn update_tray_visuals(app: &AppHandle, tray: &TrayIcon, session: Option<&Active
         let tooltip = format_macos_tooltip(session);
         set_tooltip_if_changed(app, tray, tooltip);
 
-        let title = format_macos_title(session);
+        let title = format_macos_title(session, nudge);
         set_title_if_changed(app, tray, title);
     }
 
     #[cfg(target_os = "windows")]
     {
-        let tooltip = format_windows_tooltip(session);
+        let tooltip = format_windows_tooltip(session, nudge);
         set_tooltip_if_changed(app, tray, tooltip);
     }
 }
 
 #[cfg(target_os = "macos")]
-fn format_macos_title(session: Option<&ActiveSession>) -> Option<String> {
+fn format_macos_title(session: Option<&ActiveSession>, nudge: bool) -> Option<String> {
     match session {
+        None if nudge => Some(" Not tracking".to_string()),
         None => None,
         Some(s) => {
             let hms = format_timer_hms(s.elapsed_secs);
@@ -209,8 +227,9 @@ fn format_macos_tooltip(session: Option<&ActiveSession>) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn format_linux_title(session: Option<&ActiveSession>) -> Option<String> {
+fn format_linux_title(session: Option<&ActiveSession>, nudge: bool) -> Option<String> {
     match session {
+        None if nudge => Some("Not tracking".to_string()),
         None => Some(String::new()),
         Some(s) => {
             let hms = format_timer_hms(s.elapsed_secs);
@@ -224,8 +243,9 @@ fn format_linux_title(session: Option<&ActiveSession>) -> Option<String> {
 }
 
 #[cfg(target_os = "windows")]
-fn format_windows_tooltip(session: Option<&ActiveSession>) -> String {
+fn format_windows_tooltip(session: Option<&ActiveSession>, nudge: bool) -> String {
     match session {
+        None if nudge => "Timea — Not tracking\nClick to start a timer".to_string(),
         None => "Timea — Click to start tracking".to_string(),
         Some(s) => {
             let hms = format_timer_hms(s.elapsed_secs);
@@ -351,15 +371,13 @@ fn handle_linux_menu_event(app: &AppHandle, id: &str) {
 
     match id {
         "toggle_pause" => {
-            let (updated, cached) = {
+            let cached = {
                 let db_mutex = app.state::<Mutex<Database>>();
                 let db = db_mutex.lock().unwrap();
-                let updated = db.toggle_pause().ok().flatten();
-                let cached = db.get_cached_active_session().ok().flatten();
-                (updated, cached)
+                let _ = db.toggle_pause();
+                db.get_cached_active_session().ok().flatten()
             };
-            runtime.set_active(cached);
-            sync_tray(app, updated.as_ref());
+            apply_active(app, cached);
             if runtime.is_window_visible() {
                 let _ = app.emit_to("main", "state-changed", ());
             }
@@ -370,8 +388,7 @@ fn handle_linux_menu_event(app: &AppHandle, id: &str) {
                 let db = db_mutex.lock().unwrap();
                 let _ = db.finish_task();
             }
-            runtime.set_active(None);
-            sync_tray(app, None);
+            apply_active(app, None);
             show_popover(app, None, Some("reports"));
         }
         "open_timer" => show_popover(app, None, Some("timer")),

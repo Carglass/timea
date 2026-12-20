@@ -64,6 +64,39 @@ export function formatClockRange(startedAtIso: string, endedAtIso: string): stri
   return `${start.toLocaleTimeString(undefined, opts)}–${end.toLocaleTimeString(undefined, opts)}`;
 }
 
+/** `HH:MM` value for an `<input type="time">`. */
+export function toTimeInputValue(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+/**
+ * Resolve a wall-clock `HH:MM` to its most recent occurrence at or before
+ * `now` (today, or yesterday if that time hasn't come yet today).
+ */
+export function resolveRecentTime(hhmm: string, now: Date): Date | null {
+  const match = /^(\d{1,2}):(\d{2})$/.exec(hhmm.trim());
+  if (!match) return null;
+  const h = Number(match[1]);
+  const m = Number(match[2]);
+  if (h > 23 || m > 59) return null;
+  const dt = new Date(now.getFullYear(), now.getMonth(), now.getDate(), h, m, 0, 0);
+  if (dt.getTime() > now.getTime()) {
+    dt.setDate(dt.getDate() - 1);
+  }
+  return dt;
+}
+
+/** Short clock label for a timestamp, prefixed with the day when not today. */
+export function formatClockLabel(iso: string, now: Date = new Date()): string {
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return "";
+  const time = dt.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+  const key = toLocalDateKey(dt);
+  const today = toLocalDateKey(now);
+  return key === today ? time : `${formatShortDate(key, today)} ${time}`;
+}
+
 export function escapeHtml(str: string): string {
   return str.replace(/[&<>"']/g, (ch) => {
     switch (ch) {

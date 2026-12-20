@@ -257,10 +257,21 @@ function createBrowserFallback() {
       }
       return snapshotActive();
     },
-    async finishTask(): Promise<TimeEntry | null> {
+    async setStartTime(startedAt: string): Promise<ActiveSession | null> {
+      if (!active) return null;
+      const deltaSecs = Math.round((Date.parse(active.startedAt) - Date.parse(startedAt)) / 1000);
+      if (Date.parse(startedAt) > Date.now()) throw new Error("Start time cannot be in the future");
+      active.startedAt = new Date(startedAt).toISOString();
+      active.accumSecs = Math.max(0, active.accumSecs + deltaSecs);
+      return snapshotActive();
+    },
+    async finishTask(endedAt?: string): Promise<TimeEntry | null> {
       const snap = snapshotActive();
       if (!snap) return null;
       const p = projects.find((x) => x.id === snap.projectId)!;
+      const endMs = endedAt ? Date.parse(endedAt) : Date.now();
+      const spanSecs = Math.floor((endMs - Date.parse(snap.startedAt)) / 1000);
+      if (spanSecs <= 0) throw new Error("End time must be after the start time");
       const entry: TimeEntry = {
         id: nextEntryId++,
         projectId: snap.projectId,
@@ -269,8 +280,8 @@ function createBrowserFallback() {
         projectArchived: p.archived,
         task: snap.task,
         startedAt: snap.startedAt,
-        endedAt: new Date().toISOString(),
-        durationSecs: Math.max(1, snap.elapsedSecs),
+        endedAt: new Date(endMs).toISOString(),
+        durationSecs: Math.max(1, Math.min(snap.elapsedSecs, spanSecs)),
         localDate: toLocalDateKey(new Date()),
       };
       entries.unshift(entry);
@@ -328,8 +339,16 @@ export const api = {
   togglePause: (): Promise<ActiveSession | null> =>
     isTauriRuntime() ? invoke("toggle_pause") : getFallback().togglePause(),
 
-  finishTask: (): Promise<TimeEntry | null> =>
-    isTauriRuntime() ? invoke("finish_task") : getFallback().finishTask(),
+  setStartTime: (startedAt: string): Promise<ActiveSession | null> =>
+    isTauriRuntime()
+      ? invoke("set_start_time", { startedAt })
+      : getFallback().setStartTime(startedAt),
+
+  /** Finish the active timer, optionally as of an earlier end time (ISO 8601). */
+  finishTask: (endedAt?: string): Promise<TimeEntry | null> =>
+    isTauriRuntime()
+      ? invoke("finish_task", { endedAt: endedAt ?? null })
+      : getFallback().finishTask(endedAt),
 
   discardTask: (): Promise<void> =>
     isTauriRuntime() ? invoke("discard_task") : getFallback().discardTask(),

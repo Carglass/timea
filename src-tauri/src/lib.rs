@@ -1,8 +1,11 @@
+mod activity;
+mod idle;
 mod tray;
 
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Local};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 use timea_core::{
@@ -10,6 +13,7 @@ use timea_core::{
     SchedulerPolicy, SchedulerState, TimeEntry,
 };
 
+use crate::activity::ActivityState;
 use crate::tray::{PopoverState, TraySyncState};
 
 /// Keep a hidden popover WebView warm briefly for rapid re-opens, then destroy
@@ -63,7 +67,6 @@ impl RuntimeController {
         }
     }
 
-    #[cfg(target_os = "windows")]
     pub(crate) fn snapshot_active_session(&self) -> Option<ActiveSession> {
         self.state
             .lock()
@@ -71,6 +74,14 @@ impl RuntimeController {
             .active
             .as_ref()
             .map(CachedActiveSession::to_active_session_now)
+    }
+
+    pub(crate) fn cached_active(&self) -> Option<CachedActiveSession> {
+        self.state.lock().unwrap().active.clone()
+    }
+
+    pub(crate) fn is_shut_down(&self) -> bool {
+        self.state.lock().unwrap().shutdown
     }
 
     pub(crate) fn is_window_visible(&self) -> bool {
@@ -82,6 +93,22 @@ impl RuntimeController {
         state.shutdown = true;
         self.cvar.notify_all();
     }
+}
+
+/// Propagate a new active session to the scheduler, the activity monitor and
+/// the tray after any user-driven change.
+pub(crate) fn apply_active(app: &AppHandle, cached: Option<CachedActiveSession>) {
+    app.state::<ActivityState>()
+        .on_tracking_changed(app, cached.as_ref());
+    let session = cached
+        .as_ref()
+        .map(CachedActiveSession::to_active_session_now);
+    app.state::<RuntimeController>().set_active(cached);
+    tray::sync_tray(app, session.as_ref());
+}
+
+fn parse_user_time(ts: &str) -> Result<DateTime<Local>, String> {
+    timea_core::parse_local(ts).ok_or_else(|| format!("Invalid time '{ts}'"))
 }
 
 #[derive(Serialize)]
@@ -139,7 +166,6 @@ fn set_project_archived(
 fn start_task(
     app: AppHandle,
     db: State<'_, Mutex<Database>>,
-    runtime: State<'_, RuntimeController>,
     project_id: i64,
     task: String,
 ) -> Result<ActiveSession, String> {
@@ -149,8 +175,7 @@ fn start_task(
         let cached = guard.get_cached_active_session().ok().flatten();
         (session, cached)
     };
-    runtime.set_active(cached);
-    tray::sync_tray(&app, Some(&session));
+    apply_active(&app, cached);
     tray::hide_popover(&app);
     Ok(session)
 }
@@ -159,7 +184,6 @@ fn start_task(
 fn toggle_pause(
     app: AppHandle,
     db: State<'_, Mutex<Database>>,
-    runtime: State<'_, RuntimeController>,
 ) -> Result<Option<ActiveSession>, String> {
     let (session, cached) = {
         let guard = db.lock().unwrap();
@@ -167,38 +191,56 @@ fn toggle_pause(
         let cached = guard.get_cached_active_session().ok().flatten();
         (session, cached)
     };
-    runtime.set_active(cached);
-    tray::sync_tray(&app, session.as_ref());
+    apply_active(&app, cached);
     Ok(session)
 }
 
+/// Override when the active timer started (RFC3339 timestamp).
+#[tauri::command]
+fn set_start_time(
+    app: AppHandle,
+    db: State<'_, Mutex<Database>>,
+    started_at: String,
+) -> Result<Option<ActiveSession>, String> {
+    let started_at = parse_user_time(&started_at)?;
+    let (session, cached) = {
+        let guard = db.lock().unwrap();
+        let session = guard.set_active_start_at(started_at, Local::now())?;
+        let cached = guard.get_cached_active_session().ok().flatten();
+        (session, cached)
+    };
+    apply_active(&app, cached);
+    Ok(session)
+}
+
+/// Finish the active timer, optionally as of an earlier `ended_at` (RFC3339)
+/// for when the user forgot to stop it.
 #[tauri::command]
 fn finish_task(
     app: AppHandle,
     db: State<'_, Mutex<Database>>,
-    runtime: State<'_, RuntimeController>,
+    ended_at: Option<String>,
 ) -> Result<Option<TimeEntry>, String> {
+    let now = Local::now();
+    let ended_at = match ended_at {
+        Some(ts) => parse_user_time(&ts)?,
+        None => now,
+    };
     let entry = {
         let guard = db.lock().unwrap();
-        guard.finish_task()?
+        guard.finish_task_ending_at(ended_at, now)?
     };
-    runtime.set_active(None);
-    tray::sync_tray(&app, None);
+    apply_active(&app, None);
     Ok(entry)
 }
 
 #[tauri::command]
-fn discard_task(
-    app: AppHandle,
-    db: State<'_, Mutex<Database>>,
-    runtime: State<'_, RuntimeController>,
-) -> Result<(), String> {
+fn discard_task(app: AppHandle, db: State<'_, Mutex<Database>>) -> Result<(), String> {
     {
         let guard = db.lock().unwrap();
         guard.discard_task()?;
     }
-    runtime.set_active(None);
-    tray::sync_tray(&app, None);
+    apply_active(&app, None);
     Ok(())
 }
 
@@ -329,7 +371,12 @@ fn spawn_scheduler(app: AppHandle) {
 }
 
 pub fn run() {
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // Linux sends reminders straight over D-Bus (see activity.rs).
+    #[cfg(not(target_os = "linux"))]
+    let builder = builder.plugin(tauri_plugin_notification::init());
+
+    let app = builder
         .setup(|app| {
             // Keep Timea as a menu bar accessory on macOS (no Dock icon).
             #[cfg(target_os = "macos")]
@@ -353,9 +400,11 @@ pub fn run() {
             app.manage(RuntimeController::new(initial_cached));
             app.manage(TraySyncState::default());
             app.manage(Mutex::new(PopoverState::default()));
+            app.manage(ActivityState::default());
 
             tray::setup_tray(app.handle(), initial_session.as_ref())?;
             spawn_scheduler(app.handle().clone());
+            activity::spawn(app.handle().clone());
 
             Ok(())
         })
@@ -387,6 +436,7 @@ pub fn run() {
             set_project_archived,
             start_task,
             toggle_pause,
+            set_start_time,
             finish_task,
             discard_task,
             delete_entry,
