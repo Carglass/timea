@@ -26,12 +26,8 @@ jobs:
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: jdx/mise-action@v5
+      - uses: ./.github/actions/pnpm-cache
 
       - name: Install Linux dependencies
         if: runner.os == 'Linux'

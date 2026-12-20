@@ -32,9 +32,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      - uses: jdx/mise-action@v5
+      - uses: ./.github/actions/pnpm-cache
 
       - name: Check formatting
         run: cargo fmt --all --check
@@ -49,11 +48,6 @@ jobs:
             libssl-dev
 
       # tauri::generate_context! needs the built frontend (../dist) at compile time.
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
 
