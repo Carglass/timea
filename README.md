@@ -8,8 +8,8 @@ Minimal cross-platform menu bar time tracker built with Tauri v2, Rust, and SQLi
 
 - **One-click time tracking:** Click the menu bar / tray icon to pick a project, type a task, and start.
 - **Always-visible status:**
-  - **Windows:** Distinct tray icons for idle (orange `T`), running (green `T` with active dot), and paused (amber pause bars), plus live elapsed time in the tray tooltip. Left-click pauses/resumes; right-click opens the menu to finish.
-  - **macOS:** Live timer readout (`MM:SS` / `HH:MM:SS`) in the menu bar. Left-click pauses/resumes; right-click opens the menu to finish.
+  - **Windows:** Distinct tray icons for idle (orange `T`), running (green `T` with active dot), and paused (amber pause bars), plus live elapsed time in the tray tooltip. Clicking the icon always opens the menu, where you can pause/resume or finish.
+  - **macOS:** Live timer readout (`MM:SS` / `HH:MM:SS`) in the menu bar. Clicking the icon always opens the menu, where you can pause/resume or finish.
   - **Linux (KDE / GNOME):** Live timer readout via AppIndicator/StatusNotifierItem with a quick menu for Pause/Resume, Finish & Log, Projects, and Reports.
 - **Projects:** Add projects with colors and archive/restore them without losing historical entries.
 - **Daily & Weekly Reports:** Inspect the current day/week or pick any past date/week, with totals, project breakdowns, and a 7-day weekly bar chart.

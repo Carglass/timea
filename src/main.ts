@@ -222,7 +222,6 @@ function renderTimerTab(): string {
         <button class="btn-primary" id="btnFinish" type="button">✓ Finish</button>
       </div>
       <button class="btn-danger-ghost" id="btnDiscard" type="button">Discard session</button>
-      <div class="hint">Left-click tray icon to pause/resume · Right-click for menu</div>
     `;
   }
 
