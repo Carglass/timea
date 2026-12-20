@@ -2,9 +2,9 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use tauri::image::Image;
-use tauri::tray::{TrayIcon, TrayIconBuilder};
 #[cfg(not(target_os = "linux"))]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
+use tauri::tray::{TrayIcon, TrayIconBuilder};
 use tauri::utils::config::BackgroundThrottlingPolicy;
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, Rect, WebviewUrl, WebviewWindow,
@@ -332,8 +332,13 @@ fn build_linux_menu(
 
     let open_item = MenuItem::with_id(app, "open_timer", "Open Timea…", true, None::<&str>)?;
     let projects_item = MenuItem::with_id(app, "open_projects", "Projects", true, None::<&str>)?;
-    let reports_item =
-        MenuItem::with_id(app, "open_reports", "Daily / Weekly Report", true, None::<&str>)?;
+    let reports_item = MenuItem::with_id(
+        app,
+        "open_reports",
+        "Daily / Weekly Report",
+        true,
+        None::<&str>,
+    )?;
     let sep2 = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit Timea", true, None::<&str>)?;
 

@@ -364,12 +364,11 @@ pub fn run() {
                 api.prevent_close();
                 tray::hide_popover(window.app_handle());
             }
-            WindowEvent::Focused(false) => {
+            WindowEvent::Focused(false)
                 if window.is_visible().unwrap_or(false)
-                    && tray::should_hide_on_blur(window.app_handle())
-                {
-                    tray::hide_popover(window.app_handle());
-                }
+                    && tray::should_hide_on_blur(window.app_handle()) =>
+            {
+                tray::hide_popover(window.app_handle());
             }
             WindowEvent::Destroyed => {
                 tray::on_window_destroyed(window.app_handle());
