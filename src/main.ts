@@ -13,6 +13,7 @@ import {
   toLocalDateKey,
   toTimeInputValue,
 } from "./format";
+import { dailyProjectSegments } from "./report";
 
 const COLOR_PALETTE = [
   "#ea580c",
@@ -445,15 +446,28 @@ function renderReportsTab(): string {
     !isDaily && report && report.byDay.length === 7
       ? (() => {
           const maxSecs = Math.max(1, ...report.byDay.map((d) => d.totalSecs));
+          const segmentsByDay = dailyProjectSegments(report);
           return `
             <div class="week-chart">
               ${report.byDay
                 .map((d) => {
                   const pct = d.totalSecs > 0 ? Math.max(8, Math.round((d.totalSecs / maxSecs) * 100)) : 0;
+                  const segs = segmentsByDay.get(d.date) ?? [];
+                  const segSum = segs.reduce((a, s) => a + s.secs, 0);
+                  const title = [
+                    `${d.date}: ${formatDurationHuman(d.totalSecs)}`,
+                    ...segs.map((s) => `${s.projectName}: ${formatDurationHuman(s.secs)}`),
+                  ].join("\n");
+                  const segHtml = segs
+                    .map(
+                      (s) =>
+                        `<div class="week-bar-seg" style="flex-grow:${segSum > 0 ? s.secs / segSum : 0};background:${escapeHtml(s.color)}"></div>`,
+                    )
+                    .join("");
                   return `
-                    <div class="week-col" title="${d.date}: ${formatDurationHuman(d.totalSecs)}">
+                    <div class="week-col" title="${escapeHtml(title)}">
                       <div class="week-bar-track">
-                        <div class="week-bar-fill" style="height:${pct}%"></div>
+                        <div class="week-bar-fill" style="height:${pct}%">${segHtml}</div>
                       </div>
                       <span class="week-day-lbl">${d.weekday}</span>
                     </div>`;
