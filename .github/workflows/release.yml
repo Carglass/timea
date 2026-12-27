@@ -1,6 +1,6 @@
 name: Release
 
-# Push a tag like v0.2.0 (matching the version in src-tauri/tauri.conf.json)
+# Push a tag like v0.2.0 (matching the version in src-tauri/Cargo.toml)
 # to build installers on every platform and attach them to a draft GitHub
 # Release. Review the draft, then publish it by hand.
 on:
@@ -11,7 +11,20 @@ permissions:
   contents: write
 
 jobs:
+  check-version:
+    name: Check tag matches app version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          expected="v$(python3 -c 'import tomllib; print(tomllib.load(open("src-tauri/Cargo.toml", "rb"))["package"]["version"])')"
+          if [ "$GITHUB_REF_NAME" != "$expected" ]; then
+            echo "::error file=src-tauri/Cargo.toml::Tag is $GITHUB_REF_NAME but the app version expects $expected"
+            exit 1
+          fi
+
   build:
+    needs: check-version
     name: Release (${{ matrix.platform }})
     strategy:
       fail-fast: false

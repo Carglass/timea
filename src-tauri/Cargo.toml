@@ -1,5 +1,7 @@
 [package]
 name = "timea"
+# The only place the app version is set: tauri.conf.json, package.json and
+# timea-core deliberately have none. Release tags must match it (v<version>).
 version = "0.1.0"
 description = "Minimal menu bar time tracker"
 authors = ["Timea"]
