@@ -48,6 +48,12 @@ pnpm tauri dev
 pnpm tauri build
 ```
 
+### Release a new version
+
+1. Set `version` in `src-tauri/Cargo.toml`, the only place it is defined, then run `cargo update --workspace` to refresh `Cargo.lock` and commit both.
+2. Push a matching tag (e.g. `v0.2.0`). The release workflow stops if the tag and version differ.
+3. Review and publish the draft GitHub Release.
+
 ### Rust tests
 
 ```bash
