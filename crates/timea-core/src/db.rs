@@ -269,36 +269,29 @@ impl Database {
         task: &str,
         now: DateTime<Local>,
     ) -> Result<ActiveSession, String> {
+        self.start_task_from(project_id, task, now, now)
+    }
+
+    /// Start a timer as if it had been started at `started_at` (for when the
+    /// user forgot to start it). The time since then counts as tracked.
+    pub fn start_task_from(
+        &self,
+        project_id: i64,
+        task: &str,
+        started_at: DateTime<Local>,
+        now: DateTime<Local>,
+    ) -> Result<ActiveSession, String> {
+        if started_at > now {
+            return Err("Start time cannot be in the future".to_string());
+        }
         if self.get_active_session_at(now)?.is_some() {
             return Err("A timer is already active. Finish or discard it first.".to_string());
         }
 
-        let exists: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT archived FROM projects WHERE id = ?1",
-                params![project_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| format!("failed to look up project: {e}"))?;
+        self.ensure_project_accepts_tasks(project_id)?;
+        let task_clean = clean_task(task);
 
-        match exists {
-            None => return Err("Selected project does not exist".to_string()),
-            Some(1) => return Err("Cannot start a task on an archived project".to_string()),
-            Some(_) => {}
-        }
-
-        let task_clean = {
-            let t = task.trim();
-            if t.is_empty() {
-                "General work".to_string()
-            } else {
-                t.to_string()
-            }
-        };
-
-        let ts = now.to_rfc3339();
+        let ts = started_at.to_rfc3339();
         self.conn
             .execute(
                 "INSERT INTO active_session (singleton, project_id, task, started_at, accumulated_secs, resumed_at)
@@ -309,6 +302,24 @@ impl Database {
 
         self.get_active_session_at(now)?
             .ok_or_else(|| "active session missing after insert".to_string())
+    }
+
+    fn ensure_project_accepts_tasks(&self, project_id: i64) -> Result<(), String> {
+        let archived: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT archived FROM projects WHERE id = ?1",
+                params![project_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("failed to look up project: {e}"))?;
+
+        match archived {
+            None => Err("Selected project does not exist".to_string()),
+            Some(0) => Ok(()),
+            Some(_) => Err("Cannot track time on an archived project".to_string()),
+        }
     }
 
     pub fn toggle_pause(&self) -> Result<Option<ActiveSession>, String> {
@@ -538,6 +549,90 @@ impl Database {
         Ok(())
     }
 
+    /// Log a complete session after the fact.
+    pub fn add_entry(
+        &self,
+        project_id: i64,
+        task: &str,
+        started_at: DateTime<Local>,
+        ended_at: DateTime<Local>,
+        now: DateTime<Local>,
+    ) -> Result<TimeEntry, String> {
+        let duration_secs = entry_span_secs(started_at, ended_at, now)?;
+        self.ensure_project_accepts_tasks(project_id)?;
+
+        self.conn
+            .execute(
+                "INSERT INTO time_entries (project_id, task, started_at, ended_at, duration_secs, local_date)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    project_id,
+                    clean_task(task),
+                    started_at.to_rfc3339(),
+                    ended_at.to_rfc3339(),
+                    duration_secs,
+                    started_at.format("%Y-%m-%d").to_string()
+                ],
+            )
+            .map_err(|e| format!("failed to add time entry: {e}"))?;
+
+        self.get_entry(self.conn.last_insert_rowid())
+    }
+
+    /// Change when a logged session started and ended. Time spent paused is
+    /// preserved, so the duration changes by as much as the wall-clock span.
+    pub fn update_entry_times(
+        &self,
+        id: i64,
+        started_at: DateTime<Local>,
+        ended_at: DateTime<Local>,
+        now: DateTime<Local>,
+    ) -> Result<TimeEntry, String> {
+        let span_secs = entry_span_secs(started_at, ended_at, now)?;
+        let entry = self.get_entry(id)?;
+        let paused_secs = match (parse_local(&entry.started_at), parse_local(&entry.ended_at)) {
+            (Some(start), Some(end)) => ((end - start).num_seconds() - entry.duration_secs).max(0),
+            _ => 0,
+        };
+        let duration_secs = span_secs - paused_secs;
+        if duration_secs <= 0 {
+            return Err("Session must be longer than its paused time".to_string());
+        }
+
+        self.conn
+            .execute(
+                "UPDATE time_entries
+                 SET started_at = ?1, ended_at = ?2, duration_secs = ?3, local_date = ?4
+                 WHERE id = ?5",
+                params![
+                    started_at.to_rfc3339(),
+                    ended_at.to_rfc3339(),
+                    duration_secs,
+                    started_at.format("%Y-%m-%d").to_string(),
+                    id
+                ],
+            )
+            .map_err(|e| format!("failed to update time entry: {e}"))?;
+
+        self.get_entry(id)
+    }
+
+    fn get_entry(&self, id: i64) -> Result<TimeEntry, String> {
+        self.conn
+            .query_row(
+                "SELECT te.id, te.project_id, p.name, p.color, p.archived, te.task,
+                        te.started_at, te.ended_at, te.duration_secs, te.local_date
+                 FROM time_entries te
+                 JOIN projects p ON p.id = te.project_id
+                 WHERE te.id = ?1",
+                params![id],
+                time_entry_from_row,
+            )
+            .optional()
+            .map_err(|e| format!("failed to read time entry: {e}"))?
+            .ok_or_else(|| "This session no longer exists".to_string())
+    }
+
     pub fn delete_entry(&self, id: i64) -> Result<(), String> {
         self.conn
             .execute("DELETE FROM time_entries WHERE id = ?1", params![id])
@@ -655,30 +750,55 @@ impl Database {
                  FROM time_entries te
                  JOIN projects p ON p.id = te.project_id
                  WHERE te.local_date >= ?1 AND te.local_date <= ?2
-                 ORDER BY te.id DESC",
+                 ORDER BY te.local_date DESC, julianday(te.started_at) DESC, te.id DESC",
             )
             .map_err(|e| format!("failed to prepare entries query: {e}"))?;
 
         let rows = stmt
-            .query_map(params![start_date, end_date], |row| {
-                Ok(TimeEntry {
-                    id: row.get(0)?,
-                    project_id: row.get(1)?,
-                    project_name: row.get(2)?,
-                    project_color: row.get(3)?,
-                    project_archived: row.get::<_, i64>(4)? != 0,
-                    task: row.get(5)?,
-                    started_at: row.get(6)?,
-                    ended_at: row.get(7)?,
-                    duration_secs: row.get(8)?,
-                    local_date: row.get(9)?,
-                })
-            })
+            .query_map(params![start_date, end_date], time_entry_from_row)
             .map_err(|e| format!("failed to query time entries: {e}"))?;
 
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("failed to read time entry row: {e}"))
     }
+}
+
+fn time_entry_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TimeEntry> {
+    Ok(TimeEntry {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        project_name: row.get(2)?,
+        project_color: row.get(3)?,
+        project_archived: row.get::<_, i64>(4)? != 0,
+        task: row.get(5)?,
+        started_at: row.get(6)?,
+        ended_at: row.get(7)?,
+        duration_secs: row.get(8)?,
+        local_date: row.get(9)?,
+    })
+}
+
+fn clean_task(task: &str) -> String {
+    match task.trim() {
+        "" => "General work".to_string(),
+        t => t.to_string(),
+    }
+}
+
+/// Validate user-entered session times and return the seconds between them.
+fn entry_span_secs(
+    started_at: DateTime<Local>,
+    ended_at: DateTime<Local>,
+    now: DateTime<Local>,
+) -> Result<i64, String> {
+    if ended_at > now {
+        return Err("End time cannot be in the future".to_string());
+    }
+    let secs = (ended_at - started_at).num_seconds();
+    if secs <= 0 {
+        return Err("End time must be after the start time".to_string());
+    }
+    Ok(secs)
 }
 
 /// Parse a stored RFC3339 timestamp into local time.
@@ -991,5 +1111,122 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(entry.duration_secs, 1800);
+    }
+
+    #[test]
+    fn start_from_earlier_time_counts_time_since_then() {
+        let db = Database::open_in_memory().unwrap();
+        let proj = db.create_project("Late", "#2563eb").unwrap();
+        let now = local_dt(2026, 12, 18, 9, 10, 0);
+
+        assert!(db
+            .start_task_from(proj.id, "Work", now + Duration::minutes(1), now)
+            .is_err());
+        let started = now - Duration::minutes(10);
+        let s = db.start_task_from(proj.id, "Work", started, now).unwrap();
+        assert_eq!(s.status, TimerStatus::Running);
+        assert_eq!(s.elapsed_secs, 600);
+        assert_eq!(s.started_at, started.to_rfc3339());
+
+        let entry = db
+            .finish_task_at(now + Duration::minutes(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.duration_secs, 900);
+    }
+
+    #[test]
+    fn add_entry_logs_past_session_and_validates() {
+        let db = Database::open_in_memory().unwrap();
+        let proj = db.create_project("Forgotten", "#2563eb").unwrap();
+        let now = local_dt(2026, 12, 18, 14, 0, 0);
+        let start = local_dt(2026, 12, 18, 8, 0, 0);
+        let end = start + Duration::minutes(90);
+
+        // Adding a past session works while a timer runs and leaves it alone.
+        db.start_task_at(proj.id, "Current", now).unwrap();
+        let entry = db.add_entry(proj.id, "  ", start, end, now).unwrap();
+        assert_eq!(entry.task, "General work");
+        assert_eq!(entry.duration_secs, 5400);
+        assert_eq!(entry.local_date, "2026-12-18");
+        assert!(db.get_active_session_at(now).unwrap().is_some());
+
+        assert!(db.add_entry(proj.id, "x", start, start, now).is_err());
+        assert!(db.add_entry(proj.id, "x", end, start, now).is_err());
+        assert!(db
+            .add_entry(proj.id, "x", start, now + Duration::minutes(1), now)
+            .is_err());
+        assert!(db.add_entry(9999, "x", start, end, now).is_err());
+        db.set_project_archived(proj.id, true).unwrap();
+        assert!(db.add_entry(proj.id, "x", start, end, now).is_err());
+        assert_eq!(db.get_daily_report("2026-12-18").unwrap().entries.len(), 1);
+    }
+
+    #[test]
+    fn entries_are_listed_by_start_time_not_insertion_order() {
+        let db = Database::open_in_memory().unwrap();
+        let proj = db.create_project("Order", "#2563eb").unwrap();
+        let now = local_dt(2026, 12, 18, 18, 0, 0);
+        for (task, hour) in [("noon", 12), ("evening", 16), ("morning", 8)] {
+            let start = local_dt(2026, 12, 18, hour, 0, 0);
+            db.add_entry(proj.id, task, start, start + Duration::hours(1), now)
+                .unwrap();
+        }
+        let report = db.get_daily_report("2026-12-18").unwrap();
+        let tasks: Vec<_> = report.entries.iter().map(|e| e.task.as_str()).collect();
+        assert_eq!(tasks, ["evening", "noon", "morning"]);
+    }
+
+    #[test]
+    fn update_entry_times_keeps_pauses_and_moves_day() {
+        let db = Database::open_in_memory().unwrap();
+        let proj = db.create_project("Edit", "#2563eb").unwrap();
+        let t0 = local_dt(2026, 12, 18, 9, 0, 0);
+        let now = t0 + Duration::hours(8);
+
+        // 09:00-11:00 with a 30 min pause -> 90 min tracked.
+        db.start_task_at(proj.id, "Work", t0).unwrap();
+        db.toggle_pause_at(t0 + Duration::minutes(30)).unwrap();
+        db.toggle_pause_at(t0 + Duration::minutes(60)).unwrap();
+        let end = t0 + Duration::hours(2);
+        let id = db.finish_task_at(end).unwrap().unwrap().id;
+
+        // Editing works for archived projects too.
+        db.set_project_archived(proj.id, true).unwrap();
+
+        // 08:45-11:30 -> 45 min longer, pause still excluded.
+        let e = db
+            .update_entry_times(
+                id,
+                t0 - Duration::minutes(15),
+                end + Duration::minutes(30),
+                now,
+            )
+            .unwrap();
+        assert_eq!(e.duration_secs, 135 * 60);
+        assert_eq!(e.task, "Work");
+
+        // Shorter than the pause, reversed, future or missing -> rejected.
+        assert!(db
+            .update_entry_times(id, t0, t0 + Duration::minutes(30), now)
+            .is_err());
+        assert!(db.update_entry_times(id, end, t0, now).is_err());
+        assert!(db
+            .update_entry_times(id, t0, now + Duration::minutes(1), now)
+            .is_err());
+        assert!(db.update_entry_times(9999, t0, end, now).is_err());
+        let kept = &db.get_daily_report("2026-12-18").unwrap().entries[0];
+        assert_eq!(kept.duration_secs, 135 * 60);
+
+        // Moving to the previous day moves it between reports.
+        db.update_entry_times(id, t0 - Duration::days(1), end - Duration::days(1), now)
+            .unwrap();
+        assert!(db
+            .get_daily_report("2026-12-18")
+            .unwrap()
+            .entries
+            .is_empty());
+        let moved = db.get_daily_report("2026-12-17").unwrap();
+        assert_eq!(moved.total_secs, 90 * 60);
     }
 }

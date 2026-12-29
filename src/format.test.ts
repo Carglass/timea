@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+  dayDiff,
   formatClockLabel,
   formatDurationHuman,
   formatShortDate,
   formatTimerHms,
+  parseLocalDateTime,
   resolveRecentTime,
   shiftDateKey,
   toTimeInputValue,
@@ -61,6 +63,25 @@ describe("resolveRecentTime", () => {
     expect(resolveRecentTime("", now)).toBeNull();
     expect(resolveRecentTime("25:00", now)).toBeNull();
     expect(resolveRecentTime("9h30", now)).toBeNull();
+  });
+});
+
+describe("dayDiff", () => {
+  it("counts days across months and DST changes", () => {
+    expect(dayDiff("2026-12-31", "2027-01-01")).toBe(1);
+    expect(dayDiff("2026-03-01", "2026-04-30")).toBe(60);
+    expect(dayDiff("2026-12-20", "2026-12-20")).toBe(0);
+  });
+});
+
+describe("parseLocalDateTime", () => {
+  it("combines date and time inputs in local time", () => {
+    expect(parseLocalDateTime("2026-12-20", "08:05")).toEqual(new Date(2026, 11, 20, 8, 5));
+  });
+
+  it("rejects incomplete input", () => {
+    expect(parseLocalDateTime("", "08:05")).toBeNull();
+    expect(parseLocalDateTime("2026-12-20", "")).toBeNull();
   });
 });
 

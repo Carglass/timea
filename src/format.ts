@@ -37,6 +37,12 @@ export function shiftDateKey(key: string, deltaDays: number): string {
   return toLocalDateKey(dt);
 }
 
+/** Whole days from one date key to another. */
+export function dayDiff(fromKey: string, toKey: string): number {
+  const ms = parseLocalDateKey(toKey).getTime() - parseLocalDateKey(fromKey).getTime();
+  return Math.round(ms / 86_400_000);
+}
+
 export function formatShortDate(key: string, todayKey?: string): string {
   const today = todayKey ?? toLocalDateKey(new Date());
   if (key === today) return "Today";
@@ -84,6 +90,15 @@ export function resolveRecentTime(hhmm: string, now: Date): Date | null {
   if (dt.getTime() > now.getTime()) {
     dt.setDate(dt.getDate() - 1);
   }
+  return dt;
+}
+
+/** Combine `YYYY-MM-DD` and `HH:MM` input values into a local time. */
+export function parseLocalDateTime(dateKey: string, hhmm: string): Date | null {
+  const time = /^(\d{2}):(\d{2})$/.exec(hhmm);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey) || !time) return null;
+  const dt = parseLocalDateKey(dateKey);
+  dt.setHours(Number(time[1]), Number(time[2]), 0, 0);
   return dt;
 }
 

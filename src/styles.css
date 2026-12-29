@@ -401,6 +401,30 @@ html, body {
   font-variant-numeric: tabular-nums;
 }
 
+.entry-times {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.entry-time-row {
+  display: grid;
+  grid-template-columns: 52px 1fr 120px;
+  align-items: center;
+  gap: 6px;
+}
+
+.entry-time-row .input {
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.entries-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
 .secondary-actions {
   display: flex;
   align-items: center;
@@ -703,6 +727,7 @@ html, body {
   font-variant-numeric: tabular-nums;
 }
 
+.edit-btn,
 .del-btn {
   appearance: none;
   border: none;
@@ -714,6 +739,12 @@ html, body {
   border-radius: 4px;
   cursor: pointer;
   opacity: 0.6;
+}
+
+.edit-btn:hover {
+  opacity: 1;
+  color: var(--fg);
+  background: var(--surface);
 }
 
 .del-btn:hover {

@@ -1,6 +1,7 @@
 import "./styles.css";
-import { api, type AppStateSnapshot, type Report } from "./api";
+import { api, entryPausedSecs, type AppStateSnapshot, type Report, type TimeEntry } from "./api";
 import {
+  dayDiff,
   escapeHtml,
   formatClockLabel,
   formatClockRange,
@@ -8,6 +9,7 @@ import {
   formatShortDate,
   formatTimerHms,
   formatWeekRange,
+  parseLocalDateTime,
   resolveRecentTime,
   shiftDateKey,
   toLocalDateKey,
@@ -26,10 +28,31 @@ const COLOR_PALETTE = [
   "#4f46e5",
 ];
 
+/** Prefill for "Started earlier…". */
+const DEFAULT_LATE_START_MS = 10 * 60_000;
+
 type TabId = "timer" | "projects" | "reports";
 
-/** Which timestamp of the active session is being corrected inline. */
-type TimeEdit = "start" | "end" | null;
+/**
+ * Which time is being entered inline on the Timer tab: the active session's
+ * start or end, or an earlier start for a timer that isn't running yet.
+ */
+type TimeEdit = "start" | "end" | "new" | null;
+
+/** Draft of a logged session being added (`entry` is null) or edited. */
+interface EntryForm {
+  entry: TimeEntry | null;
+  projectId: number | null;
+  task: string;
+  startDate: string;
+  startTime: string;
+  endDate: string;
+  endTime: string;
+  /** Days between start and end date, so moving the start moves the end too. */
+  daySpan: number;
+  /** Tab to go back to on cancel. */
+  returnTab: TabId;
+}
 
 interface UiState {
   tab: TabId;
@@ -45,6 +68,7 @@ interface UiState {
   toast: string;
   timeEdit: TimeEdit;
   timeDraft: string;
+  entryForm: EntryForm | null;
 }
 
 const ui: UiState = {
@@ -61,6 +85,7 @@ const ui: UiState = {
   toast: "",
   timeEdit: null,
   timeDraft: "",
+  entryForm: null,
 };
 
 let toastTimer: number | null = null;
@@ -98,6 +123,10 @@ function setToast(message: string) {
 
 function applySnapshot(snapshot: AppStateSnapshot) {
   ui.snapshot = snapshot;
+  // The timer may have been started or finished elsewhere (e.g. the tray menu).
+  if (ui.timeEdit && (ui.timeEdit === "new") === (snapshot.activeSession !== null)) {
+    ui.timeEdit = null;
+  }
   const activeProjects = snapshot.projects.filter((p) => !p.archived);
   if (
     ui.selectedProjectId === null ||
@@ -149,9 +178,19 @@ async function handleStartTask() {
     setToast("Create an active project first");
     return;
   }
+  let startedAt: string | undefined;
+  if (ui.timeEdit === "new") {
+    const at = resolveRecentTime(ui.timeDraft, new Date());
+    if (!at) {
+      setToast("Enter a time like 09:30");
+      return;
+    }
+    startedAt = at.toISOString();
+  }
   try {
-    const session = await api.startTask(ui.selectedProjectId, ui.taskDraft);
+    const session = await api.startTask(ui.selectedProjectId, ui.taskDraft, startedAt);
     ui.taskDraft = "";
+    ui.timeEdit = null;
     ui.snapshot.activeSession = session;
     render();
   } catch (err) {
@@ -170,9 +209,13 @@ async function handleTogglePause() {
 
 function openTimeEdit(kind: Exclude<TimeEdit, null>) {
   const active = ui.snapshot.activeSession;
-  if (!active) return;
+  if ((kind === "new") === (active !== null)) return;
   ui.timeEdit = kind;
-  ui.timeDraft = toTimeInputValue(kind === "start" ? new Date(active.startedAt) : new Date());
+  ui.timeDraft = toTimeInputValue(
+    kind === "start"
+      ? new Date(active!.startedAt)
+      : new Date(Date.now() - (kind === "new" ? DEFAULT_LATE_START_MS : 0))
+  );
   render();
   const input = document.getElementById("timeEditInput") as HTMLInputElement | null;
   input?.focus();
@@ -185,6 +228,10 @@ function closeTimeEdit() {
 }
 
 async function handleSaveTimeEdit() {
+  if (ui.timeEdit === "new") {
+    await handleStartTask();
+    return;
+  }
   const at = resolveRecentTime(ui.timeDraft, new Date());
   if (!at) {
     setToast("Enter a time like 09:30");
@@ -224,8 +271,110 @@ async function handleDiscardTask() {
   try {
     await api.discardTask();
     ui.snapshot.activeSession = null;
+    ui.timeEdit = null;
     render();
     setToast("Session discarded");
+  } catch (err) {
+    setToast(String(err));
+  }
+}
+
+function openEntryForm(entry: TimeEntry | null) {
+  const today = toLocalDateKey(new Date());
+  let start: Date;
+  let end: Date;
+  if (entry) {
+    start = new Date(entry.startedAt);
+    end = new Date(entry.endedAt);
+  } else if (ui.tab === "reports" && ui.reportMode === "daily" && ui.reportDate !== today) {
+    start = parseLocalDateTime(ui.reportDate, "09:00")!;
+    end = parseLocalDateTime(ui.reportDate, "10:00")!;
+  } else {
+    end = new Date();
+    start = new Date(end.getTime() - 3600_000);
+  }
+  const startDate = toLocalDateKey(start);
+  const endDate = toLocalDateKey(end);
+  ui.entryForm = {
+    entry,
+    projectId: entry?.projectId ?? ui.selectedProjectId,
+    task: entry?.task ?? ui.taskDraft,
+    startDate,
+    startTime: toTimeInputValue(start),
+    endDate,
+    endTime: toTimeInputValue(end),
+    daySpan: dayDiff(startDate, endDate),
+    returnTab: ui.tab,
+  };
+  ui.tab = "reports";
+  ui.timeEdit = null;
+  render();
+  bodyEl.scrollTop = 0;
+  document.getElementById(entry ? "entryStartTime" : "entryTask")?.focus();
+}
+
+function closeEntryForm() {
+  if (!ui.entryForm) return;
+  ui.tab = ui.entryForm.returnTab;
+  ui.entryForm = null;
+  render();
+}
+
+/**
+ * Resolve the form's inputs. Inputs only have minute precision, so an
+ * untouched time keeps the entry's exact original timestamp.
+ */
+function entryFormTimes(form: EntryForm): { start: Date; end: Date } | null {
+  const resolve = (date: string, time: string, originalIso?: string): Date | null => {
+    if (originalIso) {
+      const original = new Date(originalIso);
+      if (toLocalDateKey(original) === date && toTimeInputValue(original) === time) return original;
+    }
+    return parseLocalDateTime(date, time);
+  };
+  const start = resolve(form.startDate, form.startTime, form.entry?.startedAt);
+  const end = resolve(form.endDate, form.endTime, form.entry?.endedAt);
+  return start && end ? { start, end } : null;
+}
+
+function entryFormSummary(form: EntryForm): string {
+  const times = entryFormTimes(form);
+  if (!times) return "Enter a start and end time";
+  const spanSecs = Math.floor((times.end.getTime() - times.start.getTime()) / 1000);
+  if (spanSecs <= 0) return "End must be after start";
+  if (times.end.getTime() > Date.now()) return "End can't be in the future";
+  const pausedSecs = form.entry ? entryPausedSecs(form.entry) : 0;
+  const paused = pausedSecs >= 60 ? formatDurationHuman(pausedSecs) : "";
+  if (spanSecs <= pausedSecs) return `Must be longer than the ${formatDurationHuman(pausedSecs)} paused`;
+  const total = `Total ${formatDurationHuman(spanSecs - pausedSecs)}`;
+  return paused ? `${total} (excluding ${paused} paused)` : total;
+}
+
+async function handleSaveEntryForm() {
+  const form = ui.entryForm;
+  if (!form) return;
+  const times = entryFormTimes(form);
+  if (!times) {
+    setToast("Enter a start and end time");
+    return;
+  }
+  if (!form.entry && form.projectId === null) {
+    setToast("Create an active project first");
+    return;
+  }
+  const start = times.start.toISOString();
+  const end = times.end.toISOString();
+  try {
+    const saved = form.entry
+      ? await api.updateEntryTimes(form.entry.id, start, end)
+      : await api.addEntry(form.projectId!, form.task, start, end);
+    if (!form.entry) ui.taskDraft = "";
+    ui.entryForm = null;
+    // Show the period the session landed in.
+    ui.tab = "reports";
+    ui.reportDate = saved.localDate;
+    await refreshState();
+    setToast(`${form.entry ? "Updated to" : "Added"} ${formatDurationHuman(saved.durationSecs)}`);
   } catch (err) {
     setToast(String(err));
   }
@@ -247,20 +396,52 @@ async function handleCreateProject() {
   }
 }
 
+function renderProjectPicker(selectedId: number | null): string {
+  const activeProjects = ui.snapshot.projects.filter((p) => !p.archived);
+  return `
+    <div>
+      <span class="section-label">Project</span>
+      ${
+        activeProjects.length === 0
+          ? `<div class="empty-state">No active projects. Add or restore one in Projects.</div>`
+          : `<div class="project-list">
+              ${activeProjects
+                .map(
+                  (p) => `
+                <button type="button" class="project-item ${p.id === selectedId ? "selected" : ""}" data-select-project="${p.id}">
+                  <span class="proj-left">
+                    <span class="dot" style="background:${escapeHtml(p.color)}"></span>
+                    <span class="proj-name">${escapeHtml(p.name)}</span>
+                  </span>
+                  ${p.id === selectedId ? '<span class="check">✓</span>' : ""}
+                </button>`
+                )
+                .join("")}
+            </div>`
+      }
+    </div>`;
+}
+
+function renderTimeEditRow(label: string, saveLabel: string): string {
+  return `
+    <div class="time-edit">
+      <label class="time-edit-label" for="timeEditInput">${label}</label>
+      <input id="timeEditInput" class="input time-input" type="time" value="${escapeHtml(ui.timeDraft)}" />
+      <button type="button" class="btn-secondary" id="btnSaveTime">${saveLabel}</button>
+      <button type="button" class="mini-btn" id="btnCancelTime">Cancel</button>
+    </div>`;
+}
+
 function renderTimerTab(): string {
   const active = ui.snapshot.activeSession;
   if (active) {
     const isRunning = active.status === "running";
     const editing = ui.timeEdit;
-    const editRow = editing
-      ? `
-        <div class="time-edit">
-          <label class="time-edit-label" for="timeEditInput">${editing === "start" ? "Started at" : "Finished at"}</label>
-          <input id="timeEditInput" class="input time-input" type="time" value="${escapeHtml(ui.timeDraft)}" />
-          <button type="button" class="btn-secondary" id="btnSaveTime">${editing === "start" ? "Save" : "Log"}</button>
-          <button type="button" class="mini-btn" id="btnCancelTime">Cancel</button>
-        </div>`
-      : "";
+    const editRow = !editing
+      ? ""
+      : editing === "start"
+      ? renderTimeEditRow("Started at", "Save")
+      : renderTimeEditRow("Finished at", "Log");
     return `
       <div class="active-card">
         <div class="active-top">
@@ -292,31 +473,11 @@ function renderTimerTab(): string {
     `;
   }
 
-  const activeProjects = ui.snapshot.projects.filter((p) => !p.archived);
+  const noProjects = !ui.snapshot.projects.some((p) => !p.archived);
   const recent = ui.snapshot.recentTasks;
 
   return `
-    <div>
-      <span class="section-label">Project</span>
-      ${
-        activeProjects.length === 0
-          ? `<div class="empty-state">No active projects. Add or restore one in Projects.</div>`
-          : `<div class="project-list">
-              ${activeProjects
-                .map(
-                  (p) => `
-                <button type="button" class="project-item ${p.id === ui.selectedProjectId ? "selected" : ""}" data-select-project="${p.id}">
-                  <span class="proj-left">
-                    <span class="dot" style="background:${escapeHtml(p.color)}"></span>
-                    <span class="proj-name">${escapeHtml(p.name)}</span>
-                  </span>
-                  ${p.id === ui.selectedProjectId ? '<span class="check">✓</span>' : ""}
-                </button>`
-                )
-                .join("")}
-            </div>`
-      }
-    </div>
+    ${renderProjectPicker(ui.selectedProjectId)}
     <div>
       <label class="section-label" for="taskInput">Task</label>
       <input
@@ -328,9 +489,21 @@ function renderTimerTab(): string {
         autocomplete="off"
       />
     </div>
-    <button class="btn-primary" id="btnStart" type="button" ${activeProjects.length === 0 ? "disabled" : ""}>
-      ▶ Start Timer
-    </button>
+    ${
+      ui.timeEdit === "new"
+        ? renderTimeEditRow("Started at", "▶ Start")
+        : `<button class="btn-primary" id="btnStart" type="button" ${noProjects ? "disabled" : ""}>
+            ▶ Start Timer
+          </button>
+          <div class="secondary-actions">
+            <button class="mini-btn" id="btnStartEarlier" type="button" title="Forgot to start? Start the timer as of an earlier time" ${noProjects ? "disabled" : ""}>
+              Started earlier…
+            </button>
+            <button class="mini-btn" data-add-entry type="button" title="Log a session you forgot to track" ${noProjects ? "disabled" : ""}>
+              + Add past session
+            </button>
+          </div>`
+    }
     ${
       recent.length > 0
         ? `<div>
@@ -430,7 +603,46 @@ function renderProjectsTab(): string {
   `;
 }
 
+function renderEntryForm(form: EntryForm): string {
+  const today = toLocalDateKey(new Date());
+  const row = (label: string, key: "Start" | "End", date: string, time: string) => `
+    <div class="entry-time-row">
+      <span class="time-edit-label">${label}</span>
+      <input id="entry${key}Date" class="input" type="date" aria-label="${label} date" value="${escapeHtml(date)}" max="${today}" />
+      <input id="entry${key}Time" class="input" type="time" aria-label="${label} time" value="${escapeHtml(time)}" />
+    </div>`;
+
+  return `
+    ${
+      form.entry
+        ? `<div>
+            <span class="section-label">Edit session</span>
+            <div class="active-task">${escapeHtml(form.entry.task)}</div>
+            <div class="entry-meta">
+              <span class="dot" style="background:${escapeHtml(form.entry.projectColor)}"></span>
+              <span>${escapeHtml(form.entry.projectName)}</span>
+            </div>
+          </div>`
+        : `${renderProjectPicker(form.projectId)}
+          <div>
+            <label class="section-label" for="entryTask">Task</label>
+            <input id="entryTask" class="input" type="text" placeholder="What did you work on?" value="${escapeHtml(form.task)}" autocomplete="off" />
+          </div>`
+    }
+    <div class="entry-times">
+      ${row("Started", "Start", form.startDate, form.startTime)}
+      ${row("Finished", "End", form.endDate, form.endTime)}
+      <div class="hint" id="entrySummary">${escapeHtml(entryFormSummary(form))}</div>
+    </div>
+    <div class="btn-row">
+      <button class="btn-secondary" id="btnCancelEntry" type="button">Cancel</button>
+      <button class="btn-primary" id="btnSaveEntry" type="button">${form.entry ? "Save" : "Add session"}</button>
+    </div>
+  `;
+}
+
 function renderReportsTab(): string {
+  if (ui.entryForm) return renderEntryForm(ui.entryForm);
   const report = ui.report;
   const isDaily = ui.reportMode === "daily";
   const today = toLocalDateKey(new Date());
@@ -538,7 +750,10 @@ function renderReportsTab(): string {
       </div>
 
       <div>
-        <span class="section-label">Entries (${report.entries.length})</span>
+        <div class="entries-head">
+          <span class="section-label">Entries (${report.entries.length})</span>
+          <button type="button" class="mini-btn" data-add-entry title="Log a session you forgot to track">+ Add session</button>
+        </div>
         ${
           report.entries.length === 0
             ? `<div class="empty-state">No tasks logged for this period</div>`
@@ -559,6 +774,7 @@ function renderReportsTab(): string {
                         </div>
                         <div class="entry-right">
                           <span class="mono-dur">${formatDurationHuman(e.durationSecs)}</span>
+                          <button type="button" class="edit-btn" data-edit-entry="${e.id}" title="Edit start and end time" aria-label="Edit start and end time">✎</button>
                           <button type="button" class="del-btn" data-delete-entry="${e.id}" title="Delete entry">×</button>
                         </div>
                       </div>`;
@@ -569,6 +785,35 @@ function renderReportsTab(): string {
       </div>`
     }
   `;
+}
+
+/** Apply an entry form input in place, without re-rendering (keeps focus). */
+function updateEntryDraft(form: EntryForm, el: HTMLInputElement) {
+  switch (el.id) {
+    case "entryTask":
+      form.task = el.value;
+      return;
+    case "entryStartTime":
+      form.startTime = el.value;
+      break;
+    case "entryEndTime":
+      form.endTime = el.value;
+      break;
+    case "entryStartDate":
+      form.startDate = el.value;
+      if (el.value) {
+        form.endDate = shiftDateKey(el.value, form.daySpan);
+        (document.getElementById("entryEndDate") as HTMLInputElement).value = form.endDate;
+      }
+      break;
+    case "entryEndDate":
+      form.endDate = el.value;
+      if (el.value && form.startDate) form.daySpan = dayDiff(form.startDate, el.value);
+      break;
+    default:
+      return;
+  }
+  document.getElementById("entrySummary")!.textContent = entryFormSummary(form);
 }
 
 /** Mount the static header/main/footer shell once and bind delegated listeners. */
@@ -608,6 +853,7 @@ function mountShell() {
     if (target.dataset.tab) {
       const nextTab = target.dataset.tab as TabId;
       ui.tab = nextTab;
+      ui.entryForm = null;
       if (nextTab === "reports") {
         void loadReport().then(render);
       } else {
@@ -619,6 +865,13 @@ function mountShell() {
 
     if (target.id === "btnQuit") {
       void api.quitApp();
+      return;
+    }
+
+    if (target.dataset.selectProject && ui.entryForm) {
+      ui.entryForm.projectId = Number(target.dataset.selectProject);
+      render();
+      document.getElementById("entryTask")?.focus();
       return;
     }
 
@@ -639,6 +892,12 @@ function mountShell() {
       if (!item) return;
       ui.selectedProjectId = item.projectId;
       ui.taskDraft = item.task;
+      if (ui.timeEdit === "new") {
+        // Still choosing the start time: only fill in the project and task.
+        render();
+        document.getElementById("timeEditInput")?.focus();
+        return;
+      }
       void handleStartTask();
       return;
     }
@@ -660,6 +919,33 @@ function mountShell() {
 
     if (target.id === "btnFinishEarlier") {
       openTimeEdit("end");
+      return;
+    }
+
+    if (target.id === "btnStartEarlier") {
+      openTimeEdit("new");
+      return;
+    }
+
+    if (target.dataset.addEntry !== undefined) {
+      openEntryForm(null);
+      return;
+    }
+
+    if (target.dataset.editEntry) {
+      const id = Number(target.dataset.editEntry);
+      const entry = ui.report?.entries.find((x) => x.id === id);
+      if (entry) openEntryForm(entry);
+      return;
+    }
+
+    if (target.id === "btnSaveEntry") {
+      void handleSaveEntryForm();
+      return;
+    }
+
+    if (target.id === "btnCancelEntry") {
+      closeEntryForm();
       return;
     }
 
@@ -754,6 +1040,8 @@ function mountShell() {
       ui.newProjectName = el.value;
     } else if (el.id === "timeEditInput") {
       ui.timeDraft = el.value;
+    } else if (ui.entryForm) {
+      updateEntryDraft(ui.entryForm, el);
     }
   });
 
@@ -767,6 +1055,8 @@ function mountShell() {
       void handleCreateProject();
     } else if (el.id === "timeEditInput") {
       void handleSaveTimeEdit();
+    } else if (ui.entryForm && el instanceof HTMLInputElement) {
+      void handleSaveEntryForm();
     }
   });
 
@@ -798,6 +1088,10 @@ window.addEventListener("keydown", (e) => {
       closeTimeEdit();
       return;
     }
+    if (ui.entryForm) {
+      closeEntryForm();
+      return;
+    }
     void api.hideWindow();
   }
 });
@@ -810,6 +1104,7 @@ document.addEventListener("visibilitychange", () => {
     footerStatusEl.classList.remove("footer-toast");
     ui.report = null;
     ui.timeEdit = null;
+    ui.entryForm = null;
   }
 });
 
