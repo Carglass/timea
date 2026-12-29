@@ -162,16 +162,24 @@ fn set_project_archived(
     guard.set_project_archived(id, archived)
 }
 
+/// Start a timer, optionally as of an earlier `started_at` (RFC3339) for when
+/// the user forgot to start it.
 #[tauri::command]
 fn start_task(
     app: AppHandle,
     db: State<'_, Mutex<Database>>,
     project_id: i64,
     task: String,
+    started_at: Option<String>,
 ) -> Result<ActiveSession, String> {
+    let now = Local::now();
+    let started_at = match started_at {
+        Some(ts) => parse_user_time(&ts)?,
+        None => now,
+    };
     let (session, cached) = {
         let guard = db.lock().unwrap();
-        let session = guard.start_task(project_id, &task)?;
+        let session = guard.start_task_from(project_id, &task, started_at, now)?;
         let cached = guard.get_cached_active_session().ok().flatten();
         (session, cached)
     };
@@ -242,6 +250,35 @@ fn discard_task(app: AppHandle, db: State<'_, Mutex<Database>>) -> Result<(), St
     }
     apply_active(&app, None);
     Ok(())
+}
+
+/// Log a full session after the fact (RFC3339 timestamps).
+#[tauri::command]
+fn add_entry(
+    db: State<'_, Mutex<Database>>,
+    project_id: i64,
+    task: String,
+    started_at: String,
+    ended_at: String,
+) -> Result<TimeEntry, String> {
+    let started_at = parse_user_time(&started_at)?;
+    let ended_at = parse_user_time(&ended_at)?;
+    let guard = db.lock().unwrap();
+    guard.add_entry(project_id, &task, started_at, ended_at, Local::now())
+}
+
+/// Change the start and end of a logged session (RFC3339 timestamps).
+#[tauri::command]
+fn update_entry_times(
+    db: State<'_, Mutex<Database>>,
+    id: i64,
+    started_at: String,
+    ended_at: String,
+) -> Result<TimeEntry, String> {
+    let started_at = parse_user_time(&started_at)?;
+    let ended_at = parse_user_time(&ended_at)?;
+    let guard = db.lock().unwrap();
+    guard.update_entry_times(id, started_at, ended_at, Local::now())
 }
 
 #[tauri::command]
@@ -439,6 +476,8 @@ pub fn run() {
             set_start_time,
             finish_task,
             discard_task,
+            add_entry,
+            update_entry_times,
             delete_entry,
             get_daily_report,
             get_weekly_report,

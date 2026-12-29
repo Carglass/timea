@@ -77,6 +77,12 @@ export interface Report {
   entries: TimeEntry[];
 }
 
+/** Time within an entry's start–end span that was not tracked. */
+export function entryPausedSecs(entry: TimeEntry): number {
+  const span = Math.floor((Date.parse(entry.endedAt) - Date.parse(entry.startedAt)) / 1000);
+  return Math.max(0, span - entry.durationSecs);
+}
+
 const isTauriRuntime = () =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -191,11 +197,20 @@ function createBrowserFallback() {
       totalSecs,
       byProject: Array.from(map.values()).sort((a, b) => b.totalSecs - a.totalSecs),
       byDay,
-      entries: filtered.map((e) => {
-        const p = projects.find((x) => x.id === e.projectId);
-        return { ...e, projectArchived: p?.archived ?? e.projectArchived };
-      }),
+      entries: filtered
+        .sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt))
+        .map((e) => {
+          const p = projects.find((x) => x.id === e.projectId);
+          return { ...e, projectArchived: p?.archived ?? e.projectArchived };
+        }),
     };
+  };
+
+  const entrySpanSecs = (startedAt: string, endedAt: string): number => {
+    if (Date.parse(endedAt) > Date.now()) throw new Error("End time cannot be in the future");
+    const secs = Math.floor((Date.parse(endedAt) - Date.parse(startedAt)) / 1000);
+    if (secs <= 0) throw new Error("End time must be after the start time");
+    return secs;
   };
 
   return {
@@ -237,13 +252,15 @@ function createBrowserFallback() {
       const p = projects.find((x) => x.id === id);
       if (p) p.archived = archived;
     },
-    async startTask(projectId: number, task: string): Promise<ActiveSession> {
+    async startTask(projectId: number, task: string, startedAt?: string): Promise<ActiveSession> {
+      const startMs = startedAt ? Date.parse(startedAt) : Date.now();
+      if (startMs > Date.now()) throw new Error("Start time cannot be in the future");
       active = {
         projectId,
         task: task.trim() || "General work",
-        startedAt: new Date().toISOString(),
+        startedAt: new Date(startMs).toISOString(),
         accumSecs: 0,
-        resumedAtMs: Date.now(),
+        resumedAtMs: startMs,
       };
       return snapshotActive()!;
     },
@@ -291,6 +308,37 @@ function createBrowserFallback() {
     async discardTask(): Promise<void> {
       active = null;
     },
+    async addEntry(projectId: number, task: string, startedAt: string, endedAt: string): Promise<TimeEntry> {
+      const durationSecs = entrySpanSecs(startedAt, endedAt);
+      const p = projects.find((x) => x.id === projectId)!;
+      const entry: TimeEntry = {
+        id: nextEntryId++,
+        projectId,
+        projectName: p.name,
+        projectColor: p.color,
+        projectArchived: p.archived,
+        task: task.trim() || "General work",
+        startedAt,
+        endedAt,
+        durationSecs,
+        localDate: toLocalDateKey(new Date(startedAt)),
+      };
+      entries.unshift(entry);
+      return entry;
+    },
+    async updateEntryTimes(id: number, startedAt: string, endedAt: string): Promise<TimeEntry> {
+      const spanSecs = entrySpanSecs(startedAt, endedAt);
+      const entry = entries.find((e) => e.id === id);
+      if (!entry) throw new Error("This session no longer exists");
+      const durationSecs = spanSecs - entryPausedSecs(entry);
+      if (durationSecs <= 0) throw new Error("Session must be longer than its paused time");
+      return Object.assign(entry, {
+        startedAt,
+        endedAt,
+        durationSecs,
+        localDate: toLocalDateKey(new Date(startedAt)),
+      });
+    },
     async deleteEntry(id: number): Promise<void> {
       const idx = entries.findIndex((e) => e.id === id);
       if (idx >= 0) entries.splice(idx, 1);
@@ -331,10 +379,11 @@ export const api = {
       ? invoke("set_project_archived", { id, archived })
       : getFallback().setProjectArchived(id, archived),
 
-  startTask: (projectId: number, task: string): Promise<ActiveSession> =>
+  /** Start a timer, optionally as of an earlier start time (ISO 8601). */
+  startTask: (projectId: number, task: string, startedAt?: string): Promise<ActiveSession> =>
     isTauriRuntime()
-      ? invoke("start_task", { projectId, task })
-      : getFallback().startTask(projectId, task),
+      ? invoke("start_task", { projectId, task, startedAt: startedAt ?? null })
+      : getFallback().startTask(projectId, task, startedAt),
 
   togglePause: (): Promise<ActiveSession | null> =>
     isTauriRuntime() ? invoke("toggle_pause") : getFallback().togglePause(),
@@ -352,6 +401,18 @@ export const api = {
 
   discardTask: (): Promise<void> =>
     isTauriRuntime() ? invoke("discard_task") : getFallback().discardTask(),
+
+  /** Log a full session after the fact (ISO 8601 times). */
+  addEntry: (projectId: number, task: string, startedAt: string, endedAt: string): Promise<TimeEntry> =>
+    isTauriRuntime()
+      ? invoke("add_entry", { projectId, task, startedAt, endedAt })
+      : getFallback().addEntry(projectId, task, startedAt, endedAt),
+
+  /** Change a logged session's start and end (ISO 8601); paused time is kept. */
+  updateEntryTimes: (id: number, startedAt: string, endedAt: string): Promise<TimeEntry> =>
+    isTauriRuntime()
+      ? invoke("update_entry_times", { id, startedAt, endedAt })
+      : getFallback().updateEntryTimes(id, startedAt, endedAt),
 
   deleteEntry: (id: number): Promise<void> =>
     isTauriRuntime() ? invoke("delete_entry", { id }) : getFallback().deleteEntry(id),
