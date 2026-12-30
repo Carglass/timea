@@ -16,7 +16,7 @@ Minimal cross-platform menu bar time tracker built with Tauri v2, Rust, and SQLi
 - **Add and edit sessions:** Log a session you forgot entirely with "+ Add past session" (Timer) or "+ Add session" (Reports), and click ✎ on any logged entry to change its start and end. Time spent paused stays excluded when you edit.
 - **Pauses on standby:** If the computer sleeps while a timer runs, Timea pauses it as of the moment it went to sleep (within ~20 s), so the time asleep isn't logged.
 - **Gentle "not tracking" reminder:** After 5 minutes of active use with no timer running (or a paused one), Timea shows a quiet, low-urgency notification and a "Not tracking" hint by the tray icon, repeating at most every 30 minutes. Activity comes from input idle time (Wayland `ext-idle-notify` on Linux, e.g. KDE Plasma, with GNOME Mutter / freedesktop ScreenSaver D-Bus fallbacks; CoreGraphics on macOS, `GetLastInputInfo` on Windows). Being idle for 3+ minutes counts as away, and 10+ minutes resets the countdown.
-- **Projects:** Add projects with colors and archive/restore them without losing historical entries.
+- **Projects:** Add projects, pick their color from the Google Calendar palette (changeable any time), and archive/restore them without losing historical entries.
 - **Daily & Weekly Reports:** Inspect the current day/week or pick any past date/week, with totals, project breakdowns, and a 7-day weekly bar chart.
 - **Local-first persistence:** Stored in a local SQLite database (`timea.db`) inside the OS app data directory, including crash-safe active timer recovery.
 

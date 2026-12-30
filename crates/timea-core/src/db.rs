@@ -190,6 +190,20 @@ impl Database {
         Ok(())
     }
 
+    pub fn set_project_color(&self, id: i64, color: &str) -> Result<(), String> {
+        let updated = self
+            .conn
+            .execute(
+                "UPDATE projects SET color = ?1 WHERE id = ?2",
+                params![color, id],
+            )
+            .map_err(|e| format!("failed to update project color: {e}"))?;
+        if updated == 0 {
+            return Err(format!("Project {id} not found"));
+        }
+        Ok(())
+    }
+
     pub fn get_cached_active_session(&self) -> Result<Option<CachedActiveSession>, String> {
         let mut stmt = self
             .conn
@@ -903,6 +917,27 @@ mod tests {
         let report = db.get_daily_report("2026-12-16").unwrap();
         assert_eq!(report.total_secs, 0);
         assert!(report.entries.is_empty());
+    }
+
+    #[test]
+    fn changing_project_color_applies_to_active_session_and_history() {
+        let db = Database::open_in_memory().unwrap();
+        let proj = db.create_project("Timea", "#039be5").unwrap();
+        let t0 = local_dt(2026, 12, 16, 9, 0, 0);
+        db.start_task_at(proj.id, "Logged", t0).unwrap();
+        let t1 = t0 + Duration::minutes(10);
+        db.finish_task_at(t1).unwrap();
+        db.start_task_at(proj.id, "Running", t1).unwrap();
+
+        db.set_project_color(proj.id, "#8e24aa").unwrap();
+
+        let snapshot = db.get_snapshot_at(t1).unwrap();
+        assert_eq!(snapshot.active_session.unwrap().project_color, "#8e24aa");
+        assert_eq!(snapshot.recent_tasks[0].project_color, "#8e24aa");
+        let report = db.get_daily_report("2026-12-16").unwrap();
+        assert_eq!(report.by_project[0].project_color, "#8e24aa");
+        assert_eq!(report.entries[0].project_color, "#8e24aa");
+        assert!(db.set_project_color(999, "#8e24aa").is_err());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 import "./styles.css";
 import { api, entryPausedSecs, type AppStateSnapshot, type Report, type TimeEntry } from "./api";
+import { DEFAULT_NEW_PROJECT_COLOR, nextProjectColor, PROJECT_COLORS } from "./colors";
 import {
   dayDiff,
   escapeHtml,
@@ -17,16 +18,7 @@ import {
 } from "./format";
 import { dailyProjectSegments } from "./report";
 
-const COLOR_PALETTE = [
-  "#ea580c",
-  "#2563eb",
-  "#16a34a",
-  "#9333ea",
-  "#db2777",
-  "#0891b2",
-  "#ca8a04",
-  "#4f46e5",
-];
+const COLOR_MENU_COLUMNS = 6;
 
 /** Prefill for "Started earlier…". */
 const DEFAULT_LATE_START_MS = 10 * 60_000;
@@ -60,7 +52,7 @@ interface UiState {
   selectedProjectId: number | null;
   taskDraft: string;
   newProjectName: string;
-  newProjectColorIdx: number;
+  newProjectColor: string;
   showArchived: boolean;
   reportMode: "daily" | "weekly";
   reportDate: string;
@@ -77,7 +69,7 @@ const ui: UiState = {
   selectedProjectId: null,
   taskDraft: "",
   newProjectName: "",
-  newProjectColorIdx: 1,
+  newProjectColor: DEFAULT_NEW_PROJECT_COLOR,
   showArchived: false,
   reportMode: "daily",
   reportDate: toLocalDateKey(new Date()),
@@ -384,13 +376,109 @@ async function handleCreateProject() {
   const name = ui.newProjectName.trim();
   if (!name) return;
   try {
-    const color = COLOR_PALETTE[ui.newProjectColorIdx % COLOR_PALETTE.length];
-    const proj = await api.createProject(name, color);
+    const proj = await api.createProject(name, ui.newProjectColor);
     ui.newProjectName = "";
-    ui.newProjectColorIdx = (ui.newProjectColorIdx + 1) % COLOR_PALETTE.length;
+    ui.newProjectColor = nextProjectColor(ui.newProjectColor);
     ui.selectedProjectId = proj.id;
     await refreshState();
     setToast(`Added "${proj.name}"`);
+  } catch (err) {
+    setToast(String(err));
+  }
+}
+
+/** `target` is a project id, or "new" for the project being added. */
+function renderColorButton(target: string, color: string, label: string): string {
+  return `
+    <button type="button" class="color-btn" data-color-for="${target}" title="Change color" aria-label="${escapeHtml(label)}" aria-haspopup="menu" aria-expanded="false">
+      <span class="dot" style="background:${escapeHtml(color)}"></span>
+      <span class="caret" aria-hidden="true">▾</span>
+    </button>`;
+}
+
+/**
+ * Open color dropdown. It lives outside the body so the scrolling project
+ * lists don't clip it and opening it doesn't reset their scroll position.
+ */
+let colorMenu: { el: HTMLElement; trigger: HTMLElement } | null = null;
+
+function openColorMenu(trigger: HTMLElement) {
+  const project = ui.snapshot.projects.find((p) => p.id === Number(trigger.dataset.colorFor));
+  const current = (project?.color ?? ui.newProjectColor).toLowerCase();
+
+  const el = document.createElement("div");
+  el.className = "color-menu";
+  el.setAttribute("role", "menu");
+  el.setAttribute("aria-label", "Project color");
+  el.style.gridTemplateColumns = `repeat(${COLOR_MENU_COLUMNS}, 26px)`;
+  el.innerHTML = PROJECT_COLORS.map(
+    ({ name, hex }) => `
+      <button type="button" class="swatch" role="menuitemradio" aria-checked="${hex === current}" data-color="${hex}" title="${name}" aria-label="${name}" style="background:${hex}">${hex === current ? "✓" : ""}</button>`
+  ).join("");
+  root.append(el);
+
+  const margin = 8;
+  const gap = 4;
+  const anchor = trigger.getBoundingClientRect();
+  const below = anchor.bottom + gap;
+  const fitsBelow = below + el.offsetHeight + margin <= window.innerHeight;
+  el.style.top = `${fitsBelow ? below : Math.max(margin, anchor.top - gap - el.offsetHeight)}px`;
+  el.style.left = `${Math.max(margin, Math.min(anchor.left, window.innerWidth - el.offsetWidth - margin))}px`;
+
+  trigger.setAttribute("aria-expanded", "true");
+  colorMenu = { el, trigger };
+  (el.querySelector<HTMLElement>('[aria-checked="true"]') ?? el.querySelector<HTMLElement>(".swatch"))?.focus();
+}
+
+function closeColorMenu() {
+  if (!colorMenu) return;
+  colorMenu.el.remove();
+  colorMenu.trigger.setAttribute("aria-expanded", "false");
+  colorMenu = null;
+}
+
+function handleColorMenuKey(e: KeyboardEvent) {
+  if (!colorMenu) return;
+  if (e.key === "Tab") {
+    e.preventDefault();
+    const { trigger } = colorMenu;
+    closeColorMenu();
+    trigger.focus();
+    return;
+  }
+  const step = {
+    ArrowLeft: -1,
+    ArrowRight: 1,
+    ArrowUp: -COLOR_MENU_COLUMNS,
+    ArrowDown: COLOR_MENU_COLUMNS,
+  }[e.key];
+  if (step === undefined) return;
+  e.preventDefault();
+  const swatches = Array.from(colorMenu.el.querySelectorAll<HTMLElement>(".swatch"));
+  const next = swatches.indexOf(document.activeElement as HTMLElement) + step;
+  swatches[next]?.focus();
+}
+
+async function handlePickColor(color: string) {
+  if (!colorMenu) return;
+  const { trigger } = colorMenu;
+  const target = trigger.dataset.colorFor!;
+  closeColorMenu();
+  if (target === "new") {
+    ui.newProjectColor = color;
+    render();
+    document.getElementById("newProjInput")?.focus();
+    return;
+  }
+  const scrollTop = trigger.closest(".project-list")?.scrollTop ?? 0;
+  try {
+    await api.setProjectColor(Number(target), color);
+    await refreshState();
+    // Re-rendering replaced the list: put the user back where they were.
+    const button = bodyEl.querySelector<HTMLElement>(`[data-color-for="${target}"]`);
+    const list = button?.closest(".project-list");
+    if (list) list.scrollTop = scrollTop;
+    button?.focus({ preventScroll: true });
   } catch (err) {
     setToast(String(err));
   }
@@ -532,15 +620,12 @@ function renderTimerTab(): string {
 function renderProjectsTab(): string {
   const active = ui.snapshot.projects.filter((p) => !p.archived);
   const archived = ui.snapshot.projects.filter((p) => p.archived);
-  const swatchColor = COLOR_PALETTE[ui.newProjectColorIdx % COLOR_PALETTE.length];
 
   return `
     <div>
       <span class="section-label">Add Project</span>
       <div class="add-row">
-        <button type="button" class="color-btn" id="btnCycleColor" title="Change project color">
-          <span class="dot" style="width:12px;height:12px;background:${swatchColor}"></span>
-        </button>
+        ${renderColorButton("new", ui.newProjectColor, "Choose color for new project")}
         <input
           id="newProjInput"
           class="input"
@@ -563,7 +648,7 @@ function renderProjectsTab(): string {
                   (p) => `
               <div class="manage-row">
                 <span class="proj-left">
-                  <span class="dot" style="background:${escapeHtml(p.color)}"></span>
+                  ${renderColorButton(String(p.id), p.color, `Change color of ${p.name}`)}
                   <span class="proj-name">${escapeHtml(p.name)}</span>
                 </span>
                 <button type="button" class="mini-btn" data-archive="${p.id}">Archive</button>
@@ -588,7 +673,7 @@ function renderProjectsTab(): string {
                         (p) => `
                     <div class="manage-row archived">
                       <span class="proj-left">
-                        <span class="dot" style="background:${escapeHtml(p.color)}"></span>
+                        ${renderColorButton(String(p.id), p.color, `Change color of ${p.name}`)}
                         <span class="proj-name">${escapeHtml(p.name)}</span>
                       </span>
                       <button type="button" class="mini-btn" data-restore="${p.id}">Restore</button>
@@ -845,7 +930,19 @@ function mountShell() {
   navButtons = root.querySelectorAll<HTMLButtonElement>("[data-tab]");
 
   root.addEventListener("click", (e) => {
-    const target = (e.target as HTMLElement | null)?.closest<HTMLElement>(
+    const clicked = e.target as HTMLElement | null;
+    if (colorMenu) {
+      const { el, trigger } = colorMenu;
+      if (el.contains(clicked)) {
+        const swatch = clicked?.closest<HTMLElement>("[data-color]");
+        if (swatch) void handlePickColor(swatch.dataset.color!);
+        return;
+      }
+      closeColorMenu();
+      if (trigger.contains(clicked)) return;
+    }
+
+    const target = clicked?.closest<HTMLElement>(
       "button, [data-tab], [data-select-project], [data-recent-idx], [data-archive], [data-restore], [data-report-mode], [data-delete-entry]"
     );
     if (!target) return;
@@ -964,9 +1061,8 @@ function mountShell() {
       return;
     }
 
-    if (target.id === "btnCycleColor") {
-      ui.newProjectColorIdx = (ui.newProjectColorIdx + 1) % COLOR_PALETTE.length;
-      render();
+    if (target.dataset.colorFor) {
+      openColorMenu(target);
       return;
     }
 
@@ -1045,7 +1141,14 @@ function mountShell() {
     }
   });
 
+  // The menu is anchored to its button, so it can't follow a scroll.
+  bodyEl.addEventListener("scroll", closeColorMenu, true);
+
   root.addEventListener("keydown", (e) => {
+    if (colorMenu) {
+      handleColorMenuKey(e);
+      return;
+    }
     if (e.key !== "Enter") return;
     const el = e.target as HTMLElement | null;
     if (!el) return;
@@ -1070,6 +1173,7 @@ function mountShell() {
 }
 
 function render() {
+  closeColorMenu();
   navButtons.forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.tab === ui.tab);
   });
@@ -1084,6 +1188,12 @@ function render() {
 
 window.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
+    if (colorMenu) {
+      const { trigger } = colorMenu;
+      closeColorMenu();
+      trigger.focus();
+      return;
+    }
     if (ui.timeEdit) {
       closeTimeEdit();
       return;
@@ -1102,6 +1212,7 @@ document.addEventListener("visibilitychange", () => {
     ui.toast = "";
     footerStatusEl.textContent = "Esc to close";
     footerStatusEl.classList.remove("footer-toast");
+    closeColorMenu();
     ui.report = null;
     ui.timeEdit = null;
     ui.entryForm = null;

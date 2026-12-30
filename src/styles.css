@@ -447,20 +447,72 @@ html, body {
 
 .color-btn {
   appearance: none;
-  width: 34px;
-  height: 34px;
+  height: 24px;
+  padding: 0 5px;
   flex-shrink: 0;
   border: 1px solid var(--border);
   background: var(--card);
-  border-radius: 7px;
+  color: var(--muted);
+  border-radius: 6px;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 4px;
 }
 
-.color-btn:hover {
+.color-btn .dot {
+  width: 12px;
+  height: 12px;
+}
+
+.color-btn .caret {
+  font-size: 9px;
+  line-height: 1;
+}
+
+.add-row .color-btn {
+  height: 34px;
+  padding: 0 8px;
+  border-radius: 7px;
+}
+
+.color-btn:hover,
+.color-btn[aria-expanded="true"] {
   border-color: var(--muted);
+}
+
+.color-menu {
+  position: fixed;
+  z-index: 10;
+  display: grid;
+  gap: 4px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--card);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
+}
+
+.swatch {
+  appearance: none;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+  text-shadow: 0 0 2px rgba(0, 0, 0, 0.6);
+  cursor: pointer;
+}
+
+.swatch:hover,
+.swatch:focus-visible {
+  outline: 2px solid var(--fg);
+  outline-offset: 1px;
 }
 
 .manage-row {
@@ -468,7 +520,7 @@ html, body {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 7px 9px;
+  padding: 4px 9px 4px 5px;
   border: 1px solid var(--border);
   border-radius: 7px;
   background: var(--card);
