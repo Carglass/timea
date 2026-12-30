@@ -201,7 +201,11 @@ function createBrowserFallback() {
         .sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt))
         .map((e) => {
           const p = projects.find((x) => x.id === e.projectId);
-          return { ...e, projectArchived: p?.archived ?? e.projectArchived };
+          return {
+            ...e,
+            projectColor: p?.color ?? e.projectColor,
+            projectArchived: p?.archived ?? e.projectArchived,
+          };
         }),
     };
   };
@@ -251,6 +255,10 @@ function createBrowserFallback() {
     async setProjectArchived(id: number, archived: boolean): Promise<void> {
       const p = projects.find((x) => x.id === id);
       if (p) p.archived = archived;
+    },
+    async setProjectColor(id: number, color: string): Promise<void> {
+      const p = projects.find((x) => x.id === id);
+      if (p) p.color = color;
     },
     async startTask(projectId: number, task: string, startedAt?: string): Promise<ActiveSession> {
       const startMs = startedAt ? Date.parse(startedAt) : Date.now();
@@ -378,6 +386,11 @@ export const api = {
     isTauriRuntime()
       ? invoke("set_project_archived", { id, archived })
       : getFallback().setProjectArchived(id, archived),
+
+  setProjectColor: (id: number, color: string): Promise<void> =>
+    isTauriRuntime()
+      ? invoke("set_project_color", { id, color })
+      : getFallback().setProjectColor(id, color),
 
   /** Start a timer, optionally as of an earlier start time (ISO 8601). */
   startTask: (projectId: number, task: string, startedAt?: string): Promise<ActiveSession> =>

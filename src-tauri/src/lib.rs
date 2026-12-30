@@ -162,6 +162,23 @@ fn set_project_archived(
     guard.set_project_archived(id, archived)
 }
 
+#[tauri::command]
+fn set_project_color(
+    db: State<'_, Mutex<Database>>,
+    runtime: State<'_, RuntimeController>,
+    id: i64,
+    color: String,
+) -> Result<(), String> {
+    let cached = {
+        let guard = db.lock().unwrap();
+        guard.set_project_color(id, &color)?;
+        guard.get_cached_active_session()?
+    };
+    // The cached session carries its project's color.
+    runtime.set_active(cached);
+    Ok(())
+}
+
 /// Start a timer, optionally as of an earlier `started_at` (RFC3339) for when
 /// the user forgot to start it.
 #[tauri::command]
@@ -471,6 +488,7 @@ pub fn run() {
             get_state,
             create_project,
             set_project_archived,
+            set_project_color,
             start_task,
             toggle_pause,
             set_start_time,
