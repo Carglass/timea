@@ -8,6 +8,36 @@ export interface DaySegment {
 }
 
 /**
+ * Returns a copy of `report` restricted to a single project, recalculating
+ * totals, project breakdown, and weekly daily buckets. Returns `report` as-is
+ * when `projectId` is `null`.
+ */
+export function filterReportByProject(report: Report, projectId: number | null): Report {
+  if (projectId === null) return report;
+
+  const entries = report.entries.filter((e) => e.projectId === projectId);
+  const totalSecs = entries.reduce((sum, e) => sum + e.durationSecs, 0);
+  const byProject = report.byProject.filter((p) => p.projectId === projectId);
+
+  const dayTotals = new Map<string, number>();
+  for (const e of entries) {
+    dayTotals.set(e.localDate, (dayTotals.get(e.localDate) ?? 0) + e.durationSecs);
+  }
+  const byDay = report.byDay.map((d) => ({
+    ...d,
+    totalSecs: dayTotals.get(d.date) ?? 0,
+  }));
+
+  return {
+    ...report,
+    totalSecs,
+    byProject,
+    byDay,
+    entries,
+  };
+}
+
+/**
  * Splits each day of a weekly report into per-project segments, ordered like
  * `report.byProject` (largest first) so colors stack consistently across days.
  */
