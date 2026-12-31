@@ -16,7 +16,7 @@ import {
   toLocalDateKey,
   toTimeInputValue,
 } from "./format";
-import { dailyProjectSegments } from "./report";
+import { dailyProjectSegments, filterReportByProject } from "./report";
 
 const COLOR_MENU_COLUMNS = 6;
 
@@ -56,6 +56,7 @@ interface UiState {
   showArchived: boolean;
   reportMode: "daily" | "weekly";
   reportDate: string;
+  reportProjectId: number | null;
   report: Report | null;
   toast: string;
   timeEdit: TimeEdit;
@@ -73,6 +74,7 @@ const ui: UiState = {
   showArchived: false,
   reportMode: "daily",
   reportDate: toLocalDateKey(new Date()),
+  reportProjectId: null,
   report: null,
   toast: "",
   timeEdit: null,
@@ -125,6 +127,12 @@ function applySnapshot(snapshot: AppStateSnapshot) {
     !activeProjects.some((p) => p.id === ui.selectedProjectId)
   ) {
     ui.selectedProjectId = activeProjects[0]?.id ?? null;
+  }
+  if (
+    ui.reportProjectId !== null &&
+    !snapshot.projects.some((p) => p.id === ui.reportProjectId)
+  ) {
+    ui.reportProjectId = null;
   }
 }
 
@@ -250,6 +258,9 @@ async function handleFinishTask(endedAt?: string) {
     ui.tab = "reports";
     ui.reportMode = "daily";
     ui.reportDate = toLocalDateKey(new Date());
+    if (entry && ui.reportProjectId !== null && ui.reportProjectId !== entry.projectId) {
+      ui.reportProjectId = null;
+    }
     await refreshState();
     if (entry) {
       setToast(`Logged ${formatDurationHuman(entry.durationSecs)}`);
@@ -287,9 +298,15 @@ function openEntryForm(entry: TimeEntry | null) {
   }
   const startDate = toLocalDateKey(start);
   const endDate = toLocalDateKey(end);
+  const filteredActiveProjectId =
+    ui.tab === "reports" &&
+    ui.reportProjectId !== null &&
+    ui.snapshot.projects.some((p) => p.id === ui.reportProjectId && !p.archived)
+      ? ui.reportProjectId
+      : null;
   ui.entryForm = {
     entry,
-    projectId: entry?.projectId ?? ui.selectedProjectId,
+    projectId: entry?.projectId ?? filteredActiveProjectId ?? ui.selectedProjectId,
     task: entry?.task ?? ui.taskDraft,
     startDate,
     startTime: toTimeInputValue(start),
@@ -365,6 +382,9 @@ async function handleSaveEntryForm() {
     // Show the period the session landed in.
     ui.tab = "reports";
     ui.reportDate = saved.localDate;
+    if (ui.reportProjectId !== null && ui.reportProjectId !== saved.projectId) {
+      ui.reportProjectId = null;
+    }
     await refreshState();
     setToast(`${form.entry ? "Updated to" : "Added"} ${formatDurationHuman(saved.durationSecs)}`);
   } catch (err) {
@@ -401,6 +421,141 @@ function renderColorButton(target: string, color: string, label: string): string
  * lists don't clip it and opening it doesn't reset their scroll position.
  */
 let colorMenu: { el: HTMLElement; trigger: HTMLElement } | null = null;
+let projectFilterMenu: { el: HTMLElement; trigger: HTMLElement } | null = null;
+
+function openProjectFilterMenu(trigger: HTMLElement) {
+  closeColorMenu();
+  const active = ui.snapshot.projects.filter((p) => !p.archived);
+  const archived = ui.snapshot.projects.filter((p) => p.archived);
+  const totalsByProject = new Map(
+    (ui.report?.byProject ?? []).map((p) => [p.projectId, p.totalSecs])
+  );
+  const reportTotal = ui.report?.totalSecs ?? 0;
+
+  const optionHtml = (
+    value: string,
+    selected: boolean,
+    leftHtml: string,
+    secs: number,
+    archivedClass = ""
+  ) => `
+    <button type="button" class="filter-option ${archivedClass}" role="menuitemradio" aria-checked="${selected}" data-filter-option="${value}">
+      <span class="proj-left">${leftHtml}</span>
+      <span class="filter-opt-right">
+        ${secs > 0 ? `<span class="filter-opt-dur">${formatDurationHuman(secs)}</span>` : ""}
+        <span class="filter-opt-check" aria-hidden="true">${selected ? "✓" : ""}</span>
+      </span>
+    </button>`;
+
+  const parts: string[] = [
+    optionHtml(
+      "all",
+      ui.reportProjectId === null,
+      `<span class="proj-name">All projects</span>`,
+      reportTotal
+    ),
+  ];
+
+  if (active.length > 0) {
+    parts.push(`<div class="filter-divider" role="separator"></div>`);
+    for (const p of active) {
+      parts.push(
+        optionHtml(
+          String(p.id),
+          ui.reportProjectId === p.id,
+          `<span class="dot" style="background:${escapeHtml(p.color)}"></span>
+           <span class="proj-name">${escapeHtml(p.name)}</span>`,
+          totalsByProject.get(p.id) ?? 0
+        )
+      );
+    }
+  }
+
+  if (archived.length > 0) {
+    parts.push(`<div class="filter-divider" role="separator"></div>`);
+    for (const p of archived) {
+      parts.push(
+        optionHtml(
+          String(p.id),
+          ui.reportProjectId === p.id,
+          `<span class="dot" style="background:${escapeHtml(p.color)}"></span>
+           <span class="proj-name">${escapeHtml(p.name)} <em class="archived-tag">(archived)</em></span>`,
+          totalsByProject.get(p.id) ?? 0,
+          "archived"
+        )
+      );
+    }
+  }
+
+  const el = document.createElement("div");
+  el.className = "filter-menu";
+  el.setAttribute("role", "menu");
+  el.setAttribute("aria-label", "Filter report by project");
+  el.innerHTML = parts.join("");
+  root.append(el);
+
+  const margin = 8;
+  const gap = 4;
+  const anchor = trigger.getBoundingClientRect();
+  el.style.width = `${Math.max(anchor.width, 180)}px`;
+  const spaceBelow = window.innerHeight - (anchor.bottom + gap) - margin;
+  const spaceAbove = anchor.top - gap - margin;
+  const openBelow = spaceBelow >= 140 || spaceBelow >= spaceAbove;
+  el.style.maxHeight = `${Math.max(100, openBelow ? spaceBelow : spaceAbove)}px`;
+  const height = el.offsetHeight;
+  el.style.top = `${openBelow ? anchor.bottom + gap : Math.max(margin, anchor.top - gap - height)}px`;
+  el.style.left = `${Math.max(margin, Math.min(anchor.left, window.innerWidth - el.offsetWidth - margin))}px`;
+
+  trigger.setAttribute("aria-expanded", "true");
+  projectFilterMenu = { el, trigger };
+  (
+    el.querySelector<HTMLElement>('[aria-checked="true"]') ??
+    el.querySelector<HTMLElement>(".filter-option")
+  )?.focus();
+}
+
+function closeProjectFilterMenu() {
+  if (!projectFilterMenu) return;
+  projectFilterMenu.el.remove();
+  projectFilterMenu.trigger.setAttribute("aria-expanded", "false");
+  projectFilterMenu = null;
+}
+
+function handleProjectFilterMenuKey(e: KeyboardEvent) {
+  if (!projectFilterMenu) return;
+  if (e.key === "Tab") {
+    e.preventDefault();
+    const { trigger } = projectFilterMenu;
+    closeProjectFilterMenu();
+    trigger.focus();
+    return;
+  }
+  const options = Array.from(
+    projectFilterMenu.el.querySelectorAll<HTMLElement>(".filter-option")
+  );
+  if (options.length === 0) return;
+  const idx = options.indexOf(document.activeElement as HTMLElement);
+  if (e.key === "ArrowDown") {
+    e.preventDefault();
+    options[Math.min(options.length - 1, idx + 1)]?.focus();
+  } else if (e.key === "ArrowUp") {
+    e.preventDefault();
+    options[Math.max(0, idx - 1)]?.focus();
+  } else if (e.key === "Home") {
+    e.preventDefault();
+    options[0]?.focus();
+  } else if (e.key === "End") {
+    e.preventDefault();
+    options[options.length - 1]?.focus();
+  }
+}
+
+function handlePickReportProject(value: string) {
+  closeProjectFilterMenu();
+  ui.reportProjectId = value === "all" ? null : Number(value);
+  render();
+  document.getElementById("btnReportProjectFilter")?.focus({ preventScroll: true });
+}
 
 function openColorMenu(trigger: HTMLElement) {
   const project = ui.snapshot.projects.find((p) => p.id === Number(trigger.dataset.colorFor));
@@ -729,6 +884,11 @@ function renderEntryForm(form: EntryForm): string {
 function renderReportsTab(): string {
   if (ui.entryForm) return renderEntryForm(ui.entryForm);
   const report = ui.report;
+  const selectedProject =
+    ui.reportProjectId !== null
+      ? ui.snapshot.projects.find((p) => p.id === ui.reportProjectId) ?? null
+      : null;
+  const displayReport = report ? filterReportByProject(report, selectedProject?.id ?? null) : null;
   const isDaily = ui.reportMode === "daily";
   const today = toLocalDateKey(new Date());
   const periodText = report
@@ -740,13 +900,13 @@ function renderReportsTab(): string {
   const isFutureBlocked = report ? report.endDate >= today : ui.reportDate >= today;
 
   const weekChartHtml =
-    !isDaily && report && report.byDay.length === 7
+    !isDaily && displayReport && displayReport.byDay.length === 7
       ? (() => {
-          const maxSecs = Math.max(1, ...report.byDay.map((d) => d.totalSecs));
-          const segmentsByDay = dailyProjectSegments(report);
+          const maxSecs = Math.max(1, ...displayReport.byDay.map((d) => d.totalSecs));
+          const segmentsByDay = dailyProjectSegments(displayReport);
           return `
             <div class="week-chart">
-              ${report.byDay
+              ${displayReport.byDay
                 .map((d) => {
                   const pct = d.totalSecs > 0 ? Math.max(8, Math.round((d.totalSecs / maxSecs) * 100)) : 0;
                   const segs = segmentsByDay.get(d.date) ?? [];
@@ -790,22 +950,51 @@ function renderReportsTab(): string {
       </div>
     </div>
 
+    <div class="report-filter">
+      <span class="time-edit-label">Project</span>
+      <button
+        type="button"
+        class="filter-btn ${selectedProject ? "active" : ""}"
+        id="btnReportProjectFilter"
+        aria-label="Filter report by project"
+        aria-haspopup="menu"
+        aria-expanded="false"
+      >
+        <span class="proj-left">
+          ${
+            selectedProject
+              ? `<span class="dot" style="background:${escapeHtml(selectedProject.color)}"></span>
+                 <span class="proj-name">${escapeHtml(selectedProject.name)}${
+                   selectedProject.archived ? ' <em class="archived-tag">(archived)</em>' : ""
+                 }</span>`
+              : `<span class="proj-name">All projects</span>`
+          }
+        </span>
+        <span class="caret" aria-hidden="true">▾</span>
+      </button>
+      ${
+        selectedProject
+          ? `<button type="button" class="filter-clear-btn" id="btnClearProjectFilter" title="Show all projects" aria-label="Clear project filter">×</button>`
+          : ""
+      }
+    </div>
+
     ${
-      !report
+      !displayReport
         ? `<div class="empty-state">Loading report…</div>`
         : `
       <div class="summary-card">
         <div class="summary-top">
           <span class="section-label" style="margin:0;">Total Tracked</span>
-          <span class="total-val">${formatDurationHuman(report.totalSecs)}</span>
+          <span class="total-val">${formatDurationHuman(displayReport.totalSecs)}</span>
         </div>
         <div class="stacked-bar">
           ${
-            report.totalSecs > 0
-              ? report.byProject
+            displayReport.totalSecs > 0
+              ? displayReport.byProject
                   .map(
                     (g) =>
-                      `<div class="bar-seg" style="width:${(g.totalSecs / report.totalSecs) * 100}%;background:${escapeHtml(g.projectColor)}"></div>`
+                      `<div class="bar-seg" style="width:${(g.totalSecs / displayReport.totalSecs) * 100}%;background:${escapeHtml(g.projectColor)}"></div>`
                   )
                   .join("")
               : ""
@@ -813,20 +1002,20 @@ function renderReportsTab(): string {
         </div>
         ${weekChartHtml}
         ${
-          report.byProject.length > 0
+          !selectedProject && displayReport.byProject.length > 0
             ? `<div class="breakdown">
-                ${report.byProject
+                ${displayReport.byProject
                   .map(
                     (g) => `
-                  <div class="breakdown-row">
+                  <button type="button" class="breakdown-row" data-filter-project="${g.projectId}" title="Filter by ${escapeHtml(g.projectName)}">
                     <span class="proj-left">
                       <span class="dot" style="background:${escapeHtml(g.projectColor)}"></span>
                       <span class="proj-name">${escapeHtml(g.projectName)}${
-                      g.projectArchived ? ' <em style="opacity:0.6">(archived)</em>' : ""
+                      g.projectArchived ? ' <em class="archived-tag">(archived)</em>' : ""
                     }</span>
                     </span>
                     <span class="mono-dur">${formatDurationHuman(g.totalSecs)}</span>
-                  </div>`
+                  </button>`
                   )
                   .join("")}
               </div>`
@@ -836,14 +1025,24 @@ function renderReportsTab(): string {
 
       <div>
         <div class="entries-head">
-          <span class="section-label">Entries (${report.entries.length})</span>
+          <span class="section-label">Entries (${displayReport.entries.length})</span>
           <button type="button" class="mini-btn" data-add-entry title="Log a session you forgot to track">+ Add session</button>
         </div>
         ${
-          report.entries.length === 0
-            ? `<div class="empty-state">No tasks logged for this period</div>`
+          displayReport.entries.length === 0
+            ? `<div class="empty-state">
+                ${
+                  selectedProject
+                    ? `No tasks logged for ${escapeHtml(selectedProject.name)} in this period${
+                        report && report.entries.length > 0
+                          ? `<div style="margin-top:6px;"><button type="button" class="mini-btn" id="btnClearProjectFilterEmpty">Show all projects</button></div>`
+                          : ""
+                      }`
+                    : "No tasks logged for this period"
+                }
+              </div>`
             : `<div class="entry-list">
-                ${report.entries
+                ${displayReport.entries
                   .map((e) => {
                     const range = formatClockRange(e.startedAt, e.endedAt);
                     return `
@@ -942,8 +1141,19 @@ function mountShell() {
       if (trigger.contains(clicked)) return;
     }
 
+    if (projectFilterMenu) {
+      const { el, trigger } = projectFilterMenu;
+      if (el.contains(clicked)) {
+        const option = clicked?.closest<HTMLElement>("[data-filter-option]");
+        if (option) handlePickReportProject(option.dataset.filterOption!);
+        return;
+      }
+      closeProjectFilterMenu();
+      if (trigger.contains(clicked)) return;
+    }
+
     const target = clicked?.closest<HTMLElement>(
-      "button, [data-tab], [data-select-project], [data-recent-idx], [data-archive], [data-restore], [data-report-mode], [data-delete-entry]"
+      "button, [data-tab], [data-select-project], [data-recent-idx], [data-archive], [data-restore], [data-report-mode], [data-filter-project], [data-delete-entry]"
     );
     if (!target) return;
 
@@ -1102,6 +1312,25 @@ function mountShell() {
       return;
     }
 
+    if (target.id === "btnReportProjectFilter") {
+      openProjectFilterMenu(target);
+      return;
+    }
+
+    if (target.id === "btnClearProjectFilter" || target.id === "btnClearProjectFilterEmpty") {
+      ui.reportProjectId = null;
+      render();
+      document.getElementById("btnReportProjectFilter")?.focus({ preventScroll: true });
+      return;
+    }
+
+    if (target.dataset.filterProject) {
+      ui.reportProjectId = Number(target.dataset.filterProject);
+      render();
+      document.getElementById("btnReportProjectFilter")?.focus({ preventScroll: true });
+      return;
+    }
+
     if (target.id === "btnPrevPeriod") {
       const step = ui.reportMode === "daily" ? -1 : -7;
       ui.reportDate = shiftDateKey(ui.reportDate, step);
@@ -1141,12 +1370,23 @@ function mountShell() {
     }
   });
 
-  // The menu is anchored to its button, so it can't follow a scroll.
-  bodyEl.addEventListener("scroll", closeColorMenu, true);
+  // Floating menus are anchored to their buttons, so they can't follow a scroll.
+  bodyEl.addEventListener(
+    "scroll",
+    () => {
+      closeColorMenu();
+      closeProjectFilterMenu();
+    },
+    true
+  );
 
   root.addEventListener("keydown", (e) => {
     if (colorMenu) {
       handleColorMenuKey(e);
+      return;
+    }
+    if (projectFilterMenu) {
+      handleProjectFilterMenuKey(e);
       return;
     }
     if (e.key !== "Enter") return;
@@ -1174,6 +1414,7 @@ function mountShell() {
 
 function render() {
   closeColorMenu();
+  closeProjectFilterMenu();
   navButtons.forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.tab === ui.tab);
   });
@@ -1191,6 +1432,12 @@ window.addEventListener("keydown", (e) => {
     if (colorMenu) {
       const { trigger } = colorMenu;
       closeColorMenu();
+      trigger.focus();
+      return;
+    }
+    if (projectFilterMenu) {
+      const { trigger } = projectFilterMenu;
+      closeProjectFilterMenu();
       trigger.focus();
       return;
     }
@@ -1213,6 +1460,7 @@ document.addEventListener("visibilitychange", () => {
     footerStatusEl.textContent = "Esc to close";
     footerStatusEl.classList.remove("footer-toast");
     closeColorMenu();
+    closeProjectFilterMenu();
     ui.report = null;
     ui.timeEdit = null;
     ui.entryForm = null;
